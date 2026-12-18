@@ -8,6 +8,29 @@ Select a section in 2D or 3D with two Ctrl+clicks. The 3D view draws the section
 
 To upgrade, close Lister, back up your INI and extract `GPXLister_for_TC_v2.9.2.zip` into the plugin directory. Replace the plugin binaries, converters and the entire `web` folder together. The plugin and source archives ship `GPXLister_example.ini` so extraction leaves your active `GPXLister.ini` untouched. See the [manual](MANUAL.md) for all controls and the [changelog](CHANGELOG.md) for fixes.
 
+## Screenshots
+
+**3D terrain · Göscheneralpsee, Switzerland**
+
+The blue section on the north shore matches the shaded interval on the elevation profile. Ctrl+click twice to select a section in either direction.
+
+![GPXLister showing a selected section of the Göscheneralpsee loop on 3D terrain and the elevation profile](TileEndPoint_rendering_samples/Goescheneralpsee_3D_selection.png)
+
+<details>
+<summary>Compare the same route in 2D and perspective view</summary>
+
+**2D map** — Follow the direction arrows around the lake and read the elevation profile below the map.
+
+![2D map with direction arrows and a slope-coloured elevation profile](TileEndPoint_rendering_samples/Goescheneralpsee_2D.png)
+
+**Perspective** — The tilted map stays flat. Labels mark the start, finish and highest point.
+
+![Tilted map of the loop with the compact statistics card and elevation labels](TileEndPoint_rendering_samples/Goescheneralpsee_perspective.png)
+
+</details>
+
+The [public trail](https://www.openstreetmap.org/relation/317468) has no timestamps, so moving time and average speed appear as N/A. Map and route © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). Terrain and elevation profile produced using [Copernicus WorldDEM-30](https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM) © DLR e.V. 2010–2014 and © Airbus Defence and Space GmbH 2014–2018 provided under COPERNICUS by the European Union and ESA. All rights reserved.
+
 ## Key Features
 
 - **Direct2D Rendering**: Smooth, anti-aliased track lines and high-quality map rendering.
