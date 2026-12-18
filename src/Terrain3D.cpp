@@ -17,6 +17,7 @@ using Microsoft::WRL::Make;
 struct Terrain3DView::Impl {
     HWND owner = nullptr;
     RECT bounds{};
+    POINT contextScreenPoint{};
     std::wstring assetFolder;
     std::wstring pendingPayload;
     std::wstring lastError;
@@ -296,6 +297,26 @@ void Terrain3DView::ClearHighlight() {
     ExecuteScript(L"window.gpxClearHighlight && window.gpxClearHighlight();");
 }
 
+void Terrain3DView::SetRange(int track, int first, int last, double lon1, double lat1, double lon2, double lat2) {
+    wchar_t script[256]{};
+    swprintf_s(script, L"window.gpxSetRange && window.gpxSetRange(%d,%d,%d,[%.8f,%.8f],[%.8f,%.8f]);",
+               track, first, last, lon1, lat1, lon2, lat2);
+    ExecuteScript(script);
+}
+
+void Terrain3DView::SetMeasurePoint(bool visible, double lon, double lat) {
+    wchar_t coords[64]{};
+    swprintf_s(coords, L"%.8f,%.8f", lon, lat);
+    ExecuteScript(std::wstring(L"window.gpxSetMeasurePoint && window.gpxSetMeasurePoint(") +
+        (visible ? L"true," : L"false,") + coords + L");");
+}
+
+// The text is built by the plugin itself (digits, letters, ':', '.', '-', spaces), so no escaping is needed.
+void Terrain3DView::SetMeasureText(int track, int point, const std::wstring& text) {
+    ExecuteScript(L"window.gpxSetMeasureText && window.gpxSetMeasureText(" +
+        std::to_wstring(track) + L"," + std::to_wstring(point) + L",'" + text + L"');");
+}
+
 void Terrain3DView::ExecuteScript(const std::wstring& script) {
     if (!impl_->webView || !impl_->desiredVisible || script.empty()) return;
     impl_->webView->ExecuteScript(script.c_str(), nullptr);
@@ -307,8 +328,18 @@ void Terrain3DView::HandleWebMessage(const std::wstring& message) {
         PostMessageW(impl_->owner, TERRAIN3D_READY_MSG, 0, 0);
         return;
     }
-    if (message == L"context") {
-        PostMessageW(impl_->owner, TERRAIN3D_CONTEXT_MSG, 0, 0);
+    int track = -1, point = -1;
+    int x, y, width, height;
+    if (swscanf_s(message.c_str(), L"context|%d|%d|%d|%d|%d|%d",
+                  &track, &point, &x, &y, &width, &height) == 6) {
+        if (!impl_->desiredVisible || x < 0 || y < 0 || x >= width || y >= height) return;
+        // Convert WebView client CSS pixels to the host's actual controller bounds.
+        const RECT& r = impl_->bounds;
+        POINT anchor{ r.left + MulDiv(x, r.right - r.left, width),
+                      r.top + MulDiv(y, r.bottom - r.top, height) };
+        if (!ClientToScreen(impl_->owner, &anchor)) return;
+        impl_->contextScreenPoint = anchor;
+        PostMessageW(impl_->owner, TERRAIN3D_CONTEXT_MSG, (WPARAM)track, (LPARAM)point);
         return;
     }
 
@@ -323,10 +354,12 @@ void Terrain3DView::HandleWebMessage(const std::wstring& message) {
         return;
     }
 
-    int track = -1;
-    int point = -1;
     if (swscanf_s(message.c_str(), L"hover|%d|%d", &track, &point) == 2) {
         PostMessageW(impl_->owner, TERRAIN3D_HOVER_MSG, (WPARAM)track, (LPARAM)point);
+        return;
+    }
+    if (swscanf_s(message.c_str(), L"range|%d|%d", &track, &point) == 2) {
+        PostMessageW(impl_->owner, TERRAIN3D_RANGE_MSG, (WPARAM)track, (LPARAM)point);
         return;
     }
     if (swscanf_s(message.c_str(), L"select|%d|%d", &track, &point) == 2) {
@@ -387,3 +420,4 @@ bool Terrain3DView::IsReady() const { return impl_->pageReady && !impl_->failed;
 bool Terrain3DView::HasFailed() const { return impl_->failed; }
 const std::wstring& Terrain3DView::LastError() const { return impl_->lastError; }
 Terrain3DCamera Terrain3DView::Camera() const { return impl_->camera; }
+POINT Terrain3DView::ContextScreenPoint() const { return impl_->contextScreenPoint; }

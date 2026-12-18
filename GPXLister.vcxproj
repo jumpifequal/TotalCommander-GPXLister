@@ -52,6 +52,7 @@
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <Import Project="$(VCTargetsPath)\BuildCustomizations\masm.props" Condition="'$(Platform)'=='Win32'" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <TargetExt>.wlx64</TargetExt>
     <OutDir>$(SolutionDir)x64\$(Configuration)\</OutDir>
@@ -103,6 +104,9 @@
       <ModuleDefinitionFile>src\GPXLister.def</ModuleDefinitionFile>
       <AdditionalDependencies>d2d1.lib;windowscodecs.lib;urlmon.lib;wininet.lib;msxml6.lib;Shell32.lib;Shlwapi.lib;gdi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
+    <ResourceCompile>
+      <PreprocessorDefinitions>_WIN64;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ResourceCompile>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
     <ClCompile>
@@ -143,6 +147,9 @@
       <ModuleDefinitionFile>src\GPXLister.def</ModuleDefinitionFile>
       <AdditionalDependencies>d2d1.lib;windowscodecs.lib;urlmon.lib;wininet.lib;msxml6.lib;Shell32.lib;Shlwapi.lib;gdi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
+    <ResourceCompile>
+      <PreprocessorDefinitions>_WIN64;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ResourceCompile>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup>
     <ClCompile>
@@ -162,10 +169,14 @@
     <ClInclude Include="src\SlopeColouring.h" />
     <ClInclude Include="src\TileCache.h" />
     <ClInclude Include="src\Ini.h" />
+    <ClInclude Include="src\TrackTiming.h" />
     <ClInclude Include="src\Terrain3D.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\GPXLister.cpp" />
+    <MASM Include="src\Win7Clock.asm" Condition="'$(Platform)'=='Win32'">
+      <UseSafeExceptionHandlers>true</UseSafeExceptionHandlers>
+    </MASM>
     <ClCompile Include="src\GPXParser.cpp" />
     <ClCompile Include="src\TileCache.cpp" />
     <ClCompile Include="src\Ini.cpp" />
@@ -174,7 +185,7 @@
   <ItemGroup>
     <None Include="MANUAL.md" />
     <None Include="CHANGELOG.md" />
-    <None Include="GPXLister.ini" />
+    <None Include="GPXLister_example.ini" />
     <None Include="pluginst.inf" />
     <None Include="src\GPXLister.def" />
     <None Include="README.md" />
@@ -195,5 +206,6 @@
     <Copy SourceFiles="@(Terrain3DAsset)" DestinationFolder="$(OutDir)web" SkipUnchangedFiles="true" />
   </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Import Project="$(VCTargetsPath)\BuildCustomizations\masm.targets" Condition="'$(Platform)'=='Win32'" />
   <ImportGroup Label="ExtensionTargets" />
 </Project>

@@ -2,9 +2,11 @@
 
 A high-performance Lister plugin for Total Commander that renders GPX, FIT, KML, and KMZ tracks using Direct2D and WIC, bypassing GDI+ to avoid header conflicts and ensure hardware acceleration.
 
-**Note**: binaries are falsely marked with some malicious signatures by VirusTotal. This is because of 3 reasons: I used v145 libraries from VS 2026, I compressed the program, and the program fetches online map tiles and elevation.
+## Version 2.9.2
 
-**Latest release:** `v2.8.2` improves the hovering circle betweekn 2D and 3D and keep the zoom level on the track consistent between 2D and 3D.
+Select a section in 2D or 3D with two Ctrl+clicks. The 3D view draws the section in blue. Hold Ctrl and drag to rotate or tilt the map. The bundled kml2gpx 1.2 reads Unicode paths and converts polygon outlines.
+
+To upgrade, close Lister, back up your INI and extract `GPXLister_for_TC_v2.9.2.zip` into the plugin directory. Replace the plugin binaries, converters and the entire `web` folder together. The plugin and source archives ship `GPXLister_example.ini` so extraction leaves your active `GPXLister.ini` untouched. See the [manual](MANUAL.md) for all controls and the [changelog](CHANGELOG.md) for fixes.
 
 ## Key Features
 
@@ -18,7 +20,7 @@ A high-performance Lister plugin for Total Commander that renders GPX, FIT, KML,
 - **Temporary Track Append**: Add extra GPX/FIT/KML/KMZ files to the current view from the map context menu.
 - **Resizable Sidebar**: A lateral panel allows for easy track selection; resize the panel by dragging its right boundary.
 - **Overlay Information**: Real-time display of cursor coordinates and the active track name.
-- **Zero Disk Footprint**: All tile caching and bitmap decoding happen in memory (RAM).
+- **2D tile cache**: GPXLister keeps native map tiles and decoded bitmaps in memory. WebView2 manages its own data for 3D views.
 - **Altitude/Speed Profiles**: Toggle altitude and speed profiles independently; speed uses its own scale and a configurable blue profile colour.
 - **Copy View to Clipboard**: Capture the current visible Lister view as PNG with `Ctrl+C`, `Ctrl+Ins`, the standard Lister copy command, or the map context menu.
 - **Robust Summaries**: The `I` information dialog uses smoothed elevation, robust sustained slope windows, stitched moving time for patched tracks, and a DPI-aware card layout.
@@ -44,6 +46,7 @@ A high-performance Lister plugin for Total Commander that renders GPX, FIT, KML,
 - **Zoom**: Mouse wheel or `+`/`-` keys (zooms toward cursor).
 - **Pan**: Left-click drag or **Arrow Keys**.
 - **3D view**: Press `D` or choose **3D view (D)** from the map context menu. Every file still opens in flat 2D.
+- **3D statistics**: Drag the card to move it. At startup the viewer looks for space clear of the route, tries a compact card and hides it if neither layout fits. Use the chart icon on the left to show or hide it.
 - **3D navigation**: Left-drag pans, wheel or `+`/`-` zooms, right-drag or `Ctrl`/`Shift`+left-drag rotates and pitches, arrows pan, `Shift`+arrows rotate/pitch, `N` points north, `U` returns top-down, and `F` fits the track.
 - **Fit to Window**: Press `F` or **Double-click** (fits the selected track or all tracks; `F` is handled reliably through Total Commander's Lister command path).
 - **Sidebar**: Drag the right edge to resize; select tracks to filter the view.
@@ -56,17 +59,25 @@ A high-performance Lister plugin for Total Commander that renders GPX, FIT, KML,
   - `V`: Speed profile on/off (saved to `showSpeedProfile` in the INI file).
   - `S`: Slope-based track colouring on/off.
 - **Information**: `I` opens the summary dialog.
+- **Section statistics**: Ctrl+click a recorded point, then Ctrl+click or click another point on the same track in 2D, 3D or the profile. A plain click after the summary clears the section.
+- **Measure from here**: Right-click a track point to set a reference, open a section summary or clear the reference. Drag the green line on the profile to move it. The 3D map shows the same reference.
 - **Map context menu**: right-click the map in 2D or 3D to switch view, choose the map style, add tracks, fit, toggle overlays, open the summary, or copy the view.
 - **Copy view**: `Ctrl+C` and `Ctrl+Ins` copy the current visible Lister view to the clipboard as PNG. The same action is available from the map right-click context menu as **Copy view to clipboard (Ctrl+C)**.
 - **Hover**: Move the mouse over the map track or profile to see synchronised crosshairs/position lines. The active point is carried across 2D/3D switches and appears immediately in the incoming view.
 
 ## Configuration (`GPXLister.ini`)
 
-You can place a `GPXLister.ini` file in the same directory as the plugin binaries to customise defaults.
+**First installation.** To customise the defaults, copy `GPXLister_example.ini` to `GPXLister.ini` beside the plugin binaries before first use. Edit the copy. The plugin reads `GPXLister.ini`.
+
+**Upgrade.** If `GPXLister.ini` already exists, keep it and copy only the new settings you want from `GPXLister_example.ini`. The example may be replaced during future updates.
 
 - `showSlopeColouringOnTrack` (int, default `0`): Enables progressive slope-based colouring for the map track polyline.
 - `showSpeedProfile` (int, default `0`): Default speed profile visibility. Runtime changes made with `V` or the map context menu are saved here.
 - `trackLineWidth` (float, default `2.0`): Stroke width for drawing the map track polyline. Values are clamped to a safe range.
+- `colorTheme` selects the 2D palette. Use `0` for Windows, `1` for light, `2` for dark or `3` for Total Commander.
+- `directionArrows=1` shows direction markers in 2D. `selectionColor=#FFFFFF` sets the 2D highlight and the outline around the blue 3D section.
+- `showMeasureFromHereMenuOption=1` enables the measurement commands. Ctrl+click selection remains available when this is disabled.
+- `timeGapThresholdSec=600` excludes longer recording gaps from timed statistics and measurements.
 - `hoverCircleRadius` (float, default `6.0`): DPI-aware logical radius shared by the 2D and 3D hover marker, clamped to `2.0` through `30.0`.
 - `speedProfileColor` (string, default `#0059F2`): Speed profile colour as `#RRGGBB`.
 - `mapTypeOrder` (string, default `standard,satellite,topo`): Display and cycle order for map styles. Valid values are `standard`, `satellite`, and `topo`.
@@ -99,7 +110,7 @@ mapTypeOrder=standard,satellite,topo
 standardTileEndpoint=https://tile.openstreetmap.org/{z}/{x}/{y}.png
 satelliteTileEndpoint=https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}
 topoTileEndpoint=https://a.tile.opentopomap.org/{z}/{x}/{y}.png
-userAgent=GPXLister/2.8
+userAgent=GPXLister/2.9
 ```
 
 ## 3D Terrain Providers

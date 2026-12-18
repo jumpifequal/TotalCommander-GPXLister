@@ -1,5 +1,28 @@
 # Changelog
 
+## v2.9.2 - 2026-12-18
+
+- Keep all 3D tracks visible when slope colouring is enabled by avoiding duplicate end stops in the colour scale.
+- Keep the 3D rotation pivot at a fixed elevation during Ctrl+drag and Shift+drag. Returning to the original angle keeps the track aligned with the cursor.
+- Ship `GPXLister_example.ini` in the plugin and source archives to preserve existing settings.
+- Isolate scripted WLXHarness hover checks from external pointer movement and report interrupted automation as `ABORT` with a nonzero exit code.
+- Select a section on the 3D map with two Ctrl+clicks in either direction. Ctrl+drag rotates the camera without changing the selection.
+- Draw the selected section in blue with a configurable outline and endpoint markers. The map and profile share the original GPX point indices.
+
+## v2.9.1 - 2026-12-18
+
+- Fixed repeated Ctrl+click restarting a selection on the same 2D track or profile.
+- Anchored the 3D context menu to the right-click, including display scaling and toolbar offsets. Measurement commands use the clicked track point and clear stale hover indicators.
+
+## v2.9.0 - 2026-12-18
+
+- Added 2D colour themes, direction arrows and configurable section highlighting.
+- Added a 3D toolbar, draggable statistics card with automatic placement, terrain labels and a shaded elevation profile with a distance axis.
+- Integrated JOUBE's [Measure from here contribution](https://github.com/jumpifequal/TotalCommander-GPXLister/issues/3) with Ctrl+click ranges, live 2D and 3D measurements, a draggable profile reference and section summaries.
+- Added configurable gap filtering and moving and stopped time statistics.
+- Updated kml2gpx to 1.2 for Unicode paths, empty points and polygon outlines. Lister displays KML conversion errors inline (#2).
+- Removed the Win32 plugin's static import of GetSystemTimePreciseAsFileTime (#1).
+
 ## v2.8.2 - Minor ahestetic adjustments
 
 * Added: new ini setting for hovering circle radius in logic pixels (DPI adapted) `hoverCircleRadius`, default value to 6.0. Valid range 2.0 - 30.0

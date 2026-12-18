@@ -1,0 +1,17 @@
+DebugView/
+OLD/
+Distribution/
+Prompts/
+Samples/
+x32/
+x64/
+/build-todo/
+WLXHarness/Release/
+WLXHarness/WLXHarness/
+.vs/
+*.vcxproj.user
+AGENTS.md
+GPXLister.ini
+!GPXLister_example.ini
+listplugin.chm
+TODO.txt

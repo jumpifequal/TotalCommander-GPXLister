@@ -34,6 +34,8 @@ struct HarnessState {
     PFN_ListCloseWindow listCloseWindow = nullptr;
     std::wstring currentFile;
     bool auto3d = false;
+    bool autoFinished = false;
+    const wchar_t* abortReason = nullptr;
     bool autoFailed = false;
     bool expect3dFailure = false;
     int expectedMode = 12;
@@ -115,6 +117,7 @@ static void AppendAutomationLog(const HarnessState& state, const wchar_t* status
 
 static void FinishAutomation(HarnessState& state, bool passed) {
     KillTimer(state.host, AUTO3D_TIMER);
+    state.autoFinished = true;
     state.autoFailed = !passed;
     AppendAutomationLog(state, passed ? L"PASS" : L"FAIL");
     PostMessageW(state.host, WM_CLOSE, 0, 0);
@@ -424,6 +427,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     if (!state->currentFile.empty()) LoadNextFile(*state, state->currentFile);
                     return 0;
                 case IDM_EXIT:
+                    state->abortReason = HIWORD(wParam) == 1 ? L"ABORT Escape" : L"ABORT Exit";
                     SendMessageW(hwnd, WM_CLOSE, 0, 0);
                     return 0;
             }
@@ -444,6 +448,8 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             }
             break;
         case WM_CLOSE:
+            if (state && !state->abortReason)
+                state->abortReason = L"ABORT WM_CLOSE";
             if (state) ClosePluginWindow(*state);
             DestroyWindow(hwnd);
             return 0;
@@ -545,7 +551,9 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         }
     }
 
-    HWND host = CreateWindowExW(0, wc.lpszClassName, L"WLX Harness Host",
+    // Keep a physical pointer crossing the test window from cancelling a scripted hover.
+    const DWORD hostStyle = state.auto3d ? WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE : 0;
+    HWND host = CreateWindowExW(hostStyle, wc.lpszClassName, L"WLX Harness Host",
                                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                                 CW_USEDEFAULT, CW_USEDEFAULT, 1000, 700,
                                 NULL, menu, hInst, &state);
@@ -555,6 +563,8 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         if (argv) LocalFree(argv);
         return 0;
     }
+
+    if (state.auto3d) SetLayeredWindowAttributes(host, 0, 255, LWA_ALPHA);
 
     // Choose a GPX/FIT/KML/KMZ file
     std::wstring gpx;
@@ -623,6 +633,10 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
 
     if (acceleratorTable) DestroyAcceleratorTable(acceleratorTable);
+    if (state.auto3d && !state.autoFinished) {
+        AppendAutomationLog(state, state.abortReason ? state.abortReason : L"ABORT WM_QUIT");
+        state.autoFailed = true;
+    }
     ClosePluginWindow(state);
     FreeLibrary(mod);
     if (argv) LocalFree(argv);

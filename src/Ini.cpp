@@ -95,6 +95,9 @@ void LoadOptions(Options& o){
 
     // read values (keep defaults if file missing)
     ReadBool(iniPath, L"useTiles", o.useTiles, o.useTiles);
+    ReadInt(iniPath, L"colorTheme", 0, o.colorTheme);
+    ReadBool(iniPath, L"directionArrows", true, o.directionArrows);
+    ReadStr(iniPath, L"selectionColor", L"#FFFFFF", o.selectionColor, 16);
     ReadBool(iniPath, L"showGridWhenNoTiles", o.showGridWhenNoTiles, o.showGridWhenNoTiles);
     ReadBool(iniPath, L"showScale", o.showScale, o.showScale);
     ReadBool(iniPath, L"showCoords", o.showCoords, o.showCoords);
@@ -138,6 +141,7 @@ void LoadOptions(Options& o){
     ReadBool(iniPath, L"showElevationProfile", o.showElevationProfile, o.showElevationProfile);
     ReadBool(iniPath, L"showSpeedProfile", o.showSpeedProfile, o.showSpeedProfile);
     ReadBool(iniPath, L"showSlopeColouringOnTrack", o.showSlopeColouringOnTrack, o.showSlopeColouringOnTrack);
+    ReadBool(iniPath, L"showMeasureFromHereMenuOption", o.showMeasureFromHereMenuOption, o.showMeasureFromHereMenuOption);
     ReadFloat(iniPath, L"trackLineWidth", o.trackLineWidth, o.trackLineWidth);
     ReadClampedFloat(iniPath, L"hoverCircleRadius", o.hoverCircleRadius, 2.0f, 30.0f, o.hoverCircleRadius);
     ReadStr(iniPath, L"speedProfileColor", o.speedProfileColor, o.speedProfileColor, 16);
@@ -151,6 +155,8 @@ void LoadOptions(Options& o){
     ReadInt(iniPath, L"kmlTimeoutSec", o.kmlTimeoutSec, o.kmlTimeoutSec);
     if (o.kmlTimeoutSec < 1) o.kmlTimeoutSec = 1;
     if (o.kmlTimeoutSec > 3600) o.kmlTimeoutSec = 3600;
+    ReadInt(iniPath, L"timeGapThresholdSec", o.timeGapThresholdSec, o.timeGapThresholdSec);
+    if (o.timeGapThresholdSec <= 0) o.timeGapThresholdSec = 600;
 }
 
 void SaveOptionBool(const wchar_t* key, bool value) {

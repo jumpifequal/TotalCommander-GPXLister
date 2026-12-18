@@ -12,6 +12,7 @@ constexpr UINT TERRAIN3D_SELECT_MSG = WM_APP + 23;
 constexpr UINT TERRAIN3D_CONTEXT_MSG = WM_APP + 24;
 constexpr UINT TERRAIN3D_KEY_MSG = WM_APP + 25;
 constexpr UINT TERRAIN3D_HIGHLIGHTED_MSG = WM_APP + 26;
+constexpr UINT TERRAIN3D_RANGE_MSG = WM_APP + 27;
 constexpr LPARAM TERRAIN3D_MOD_SHIFT = 1;
 constexpr LPARAM TERRAIN3D_MOD_CONTROL = 2;
 
@@ -42,12 +43,16 @@ public:
     void SetSlopeColouring(bool enabled);
     void HighlightPoint(int trackIndex, int pointIndex, double lon, double lat, bool focusCamera);
     void ClearHighlight();
+    void SetRange(int track, int first, int last, double lon1, double lat1, double lon2, double lat2);
+    void SetMeasurePoint(bool visible, double lon, double lat);
+    void SetMeasureText(int track, int point, const std::wstring& text);
     void Shutdown();
 
     bool IsReady() const;
     bool HasFailed() const;
     const std::wstring& LastError() const;
     Terrain3DCamera Camera() const;
+    POINT ContextScreenPoint() const;
 
 private:
     struct Impl;

@@ -4,6 +4,8 @@
 
 **FIT/KML support:** `.fit` files are converted transparently through `Fit2Gpx.exe`, and `.kml` or `.kmz` files through `kml2gpx.exe`, into a temporary GPX file, rendered through the existing GPX engine, and cleaned up after loading.
 
+The bundled kml2gpx 1.2 accepts Unicode paths and skips points without coordinates. Each polygon boundary becomes a separate closed track, including any inner rings. GPX stores the outlines without a fill. KML conversion errors appear in Lister. Opening the next valid file restores the map.
+
 **Purpose:** Fast preview of .gpx tracks in Total Commander's Lister (10/11+), featuring interactive maps, elevation profiles, and multi-track selection.
 
 ## 1) Intent & Overview
@@ -39,7 +41,9 @@
 1. Copy **`x32\Release\GPXLister.wlx`** (and/or **`x64\Release\GPXLister.wlx64`**) to a dedicated folder (e.g. `%COMMANDER_PATH%\Plugins\WLX\GPXLister\`). Copy the complete **`web`** folder beside the plugin for 3D support. Keep **`Fit2Gpx.exe`** in the same folder if you want `.fit` support and **`kml2gpx.exe`** in the same folder if you want `.kml` and `.kmz` support.
 2. In **Total Commander**: Navigate to `Configuration -> Options... -> Plugins -> Lister plugins (WLX) -> Add...`.
 3. Select the plugin binary and confirm the detect string.
-4. *(Optional)* Place a customised **`GPXLister.ini`** in the same folder as the plugin.
+4. On a new installation, optionally copy `GPXLister_example.ini` to `GPXLister.ini` beside the plugin before first use. If the file already exists, keep it.
+
+**Updating an existing installation.** Close Lister and extract the new distribution into the plugin folder. Both the plugin and source ZIPs include `GPXLister_example.ini`. Extracting them leaves `GPXLister.ini` unchanged. Compare the example with your active file and merge individual settings as needed. Keep custom keys and endpoints in the active file because future updates can replace the example.
 
 ### B) Recommended Detect String
 
@@ -71,11 +75,29 @@ EXT="GPX" | EXT="FIT" | EXT="KML" | EXT="KMZ"
 
 - **Ctrl+C / Ctrl+Ins** - Copy the current visible Lister view to the clipboard as PNG.
 
-- **I/i** - Open the DPI-aware track information dialog.
+- **I/i** - Show statistics for the highlighted range, selected track or all tracks.
+
+- **Ctrl+click**, then **Ctrl+click** or **click** another recorded point on the same track in 2D, 3D or the profile. Either order works. The summary opens automatically. Click the map again to clear the range. Set `selectionColor=#FFFFFF` to set the 2D highlight and the 3D outline or `directionArrows=0` to hide the direction markers.
 
 - **S/s** - Toggle **slope-based track colouring** on/off (progressive colouring based on gradient).
-  
-  ### Mouse Interactions
+
+### Measuring a section
+
+In 3D, Ctrl+click the start and Ctrl+click the end. The selected section appears in blue with a contrasting outline on the map and a blue band on the profile. After closing the summary, Ctrl+click again to start a new section or click normally to clear the highlighted range. The green measurement reference has its own **Remove measure from here** command.
+
+Move the mouse at least four CSS pixels while holding Ctrl and the left button to rotate or tilt the map. This leaves an unfinished or completed selection intact, even if you drag back to the starting position before releasing.
+
+Right-click a point on the track and choose **Measure from here**. A green circle marks the reference on the 2D or 3D map. Drag its green line on the profile to change the reference. Hover another point to read the distance along the track and the elapsed time when available. Values before the reference are negative. Without a reference on that track, the measurement starts at its first point.
+
+Choose **Measure summary** at the destination to highlight the section and open its statistics. The summary uses positive distances and durations in either direction. Gain and loss use the full track's smoothed elevation so adjacent sections add up. **Remove measure from here** clears the reference and the highlight. Ctrl+click also sets the reference when the menu is enabled. Set `showMeasureFromHereMenuOption=0` to keep only Ctrl+click selection.
+
+The summary adds recorded intervals within each segment. Missing, duplicate or reversed times, gaps over `timeGapThresholdSec` (default 600 seconds) and speeds above 150 km/h contribute neither time nor distance to the averages. The distance card still shows the entire geometry. Movement starts at 1 km/h. Moving average uses only moving distance and time. Slower consecutive samples form a stop. A segment boundary or discarded interval ends the stop. These estimates leave source timestamps unchanged.
+
+### Map appearance
+
+The 2D map uses `colorTheme=0` for the Windows app theme, `1` for light, `2` for dark or `3` for the Total Commander theme. Dark mode dims the raster background while preserving track colours.
+
+### Mouse Interactions
 
 - **Left-drag** - Pan the map.
 
@@ -116,7 +138,11 @@ EXT="GPX" | EXT="FIT" | EXT="KML" | EXT="KMZ"
 
 - **Elevation Profile:** Synchronised hover line showing elevation at specific points along the track.
 
-- **3D overlays:** Track name and summary stay at top-left; hovering a track point adds coordinates, elevation, speed, and the source GPX time converted to local time. Hovering or clicking the altitude/speed profile highlights the same position with a visible 3D point marker; double-click also focuses the camera. Pressing `D` immediately hands the active hover point to the incoming view, showing its marker and one matching profile guide without requiring camera movement. These are transient hover indicators: both follow the live point and disappear on mouse-out instead of returning to the transition point.
+- **3D overlays:** The left toolbar fits and zooms the track, changes the pitch, toggles statistics, labels, elevation and slope colours, opens track information and returns to 2D. The layers button below the compass cycles maps (Shift reverses direction). The statistics card shows distance, ascent, descent, highest point, moving time and average speed over valid timed intervals. Hovering a track point shows coordinates, elevation, speed, and the source GPX time converted to local time. Hovering or clicking the altitude/speed profile highlights the same position with a visible 3D point marker; double-click also focuses the camera. Pressing `D` immediately hands the active hover point to the incoming view, showing its marker and one matching profile guide without requiring camera movement. These are transient hover indicators: both follow the live point and disappear on mouse-out instead of returning to the transition point.
+
+For a single displayed track, the map marks the start, finish and highest sample. Start and finish share a label when less than 15 m apart. Named waypoints use the remaining slots in a 64-label budget. Overlapping map labels are suppressed. The shaded elevation profile uses the same track distances and shows the high point when space permits. Compact windows simplify the card and profile.
+
+Drag anywhere on the statistics card with the left mouse button to reposition it. When 3D opens, GPXLister checks the rendered track for free space. If the full card would overlap the route, it tries a compact layout. If neither fits, use the statistics button on the left toolbar to show it manually. Panning and zooming keep the card in place.
 
 ### Optional 3D view
 
@@ -135,6 +161,8 @@ GPXLister can render the track polyline with progressive colouring driven by the
 - **Rendering quality:** Track stroke uses rounded joins and caps to avoid visible seams when colours change between windows.
 
 ## 5) INI Configuration (`GPXLister.ini`)
+
+The plugin looks for `GPXLister.ini` beside the WLX binary first, then in the working directory. Missing options use built-in defaults. The plugin can save settings during use. Editing `GPXLister_example.ini` alone has no effect.
 
 | Key                         | Type   | Default                                                 | Description                                                                                                                     |
 | --------------------------- | ------ | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
@@ -184,7 +212,7 @@ mapTypeOrder=standard,satellite,topo
 standardTileEndpoint=https://tile.openstreetmap.org/{z}/{x}/{y}.png
 satelliteTileEndpoint=https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}
 topoTileEndpoint=https://a.tile.opentopomap.org/{z}/{x}/{y}.png
-userAgent=GPXLister/2.8
+userAgent=GPXLister/2.9
 ```
 
 | Provider                    | INI endpoint example                                                                                                                                                        | Pros                                                                                                                   | Cons and limits                                                                                                                                                                                             |
@@ -226,6 +254,24 @@ Unsupported or limited cases:
 - Largely coded via Gemini Pro.
 
 ## Versions
+
+### v2.9.2 (2026-12-18)
+
+- Keep the 3D rotation pivot at a fixed elevation during Ctrl+drag and Shift+drag. Returning to the original angle keeps the track aligned with the cursor.
+- Ship `GPXLister_example.ini` to preserve the user configuration during upgrades.
+- Added Ctrl+click selection and blue section highlighting to both 3D views. Ctrl+drag continues to rotate the map.
+
+### v2.9.1 (2026-12-18)
+
+- Keep Ctrl pressed for both clicks to complete a section on the same track. A plain second click still works.
+- Right-click directly on the 3D track to measure from that point or end a section there. Right-clicking empty space disables both commands.
+
+### v2.9.0 (2026-12-18)
+
+- Measure a section in either direction and inspect moving time, stops and recording gaps.
+- Choose the 2D colour theme, direction arrows and selection highlight in the INI.
+- Use the 3D toolbar, reposition the statistics card and follow landmarks on the shaded profile.
+- Import KML and KMZ with kml2gpx 1.2. The Win32 plugin also removes a static dependency on the precise Windows clock API.
 
 * **v2.8.2 - Minor ahestetic adjustments**
   

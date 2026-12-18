@@ -6,12 +6,50 @@
   <link rel="stylesheet" href="maplibre-gl.css">
   <style>
     html, body, #map { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+    #map { left: 40px; width: calc(100% - 40px); }
     body { background: #eef2f4; font: 13px "Segoe UI", sans-serif; }
-    #overlay {
-      position: absolute; left: 8px; top: 8px; z-index: 3; max-width: min(520px, calc(100% - 70px));
-      padding: 6px 8px; color: #111; background: rgba(255,255,255,.86);
-      border: 1px solid rgba(0,0,0,.2); border-radius: 3px; pointer-events: none;
-      white-space: pre-line;
+    #tools, #stats, #overlay, #layers {
+      position: absolute; z-index: 3; color: #17212b; background: rgba(255,255,255,.92);
+      border-radius: 6px; box-shadow: 0 1px 5px #0003;
+    }
+    #tools { left: 0; top: 0; bottom: 0; overflow-y: auto; scrollbar-width: none; border-radius: 0; padding: 5px 0; }
+    button { display: grid; place-items: center; border: 0; background: transparent; color: inherit;
+      width: 40px; height: clamp(29px, 9vh, 39px); cursor: pointer; }
+    button:hover, button[aria-pressed=true] { background: #dbeaf6; color: #005993; }
+    button:focus-visible { outline: 2px solid #006bac; outline-offset: -2px; }
+    svg { width: 19px; height: 19px; stroke: currentColor; fill: none; stroke-width: 1.7;
+      stroke-linecap: round; stroke-linejoin: round; }
+    #tools button:nth-child(5), #tools button:nth-child(9) { border-top: 1px solid #0002; }
+    #layers { right: 10px; top: 49px; width: 29px; height: 29px; }
+    #layers:hover { background: #dbeaf6; }
+    #stats, #overlay { pointer-events: none; left: 52px; font-variant-numeric: tabular-nums; }
+    #stats { top: 12px; padding: 10px 13px; width: 126px; pointer-events: auto;
+      cursor: grab; user-select: none; touch-action: none; }
+    #stats:active { cursor: grabbing; }
+    #name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600;
+      padding-bottom: 7px; border-bottom: 1px solid #0002; }
+    .metric { display: grid; grid-template-columns: 31px auto; margin-top: 6px; line-height: 15px; }
+    .metric svg { grid-row: span 2; align-self: center; }
+    .metric span { font-size: 11px; color: #475664; }
+    .metric b { font-size: 14px; font-weight: 600; }
+    #overlay { bottom: 30px; padding: 7px 10px; max-width: min(460px, calc(100% - 88px));
+      white-space: pre-line; overflow-wrap: anywhere; }
+    #overlay:empty { display: none; }
+    @media (max-height: 420px) {
+      #stats { width: 110px; padding: 8px 11px; }
+      #name { display: none; }
+      .metric { margin-top: 3px; }
+    }
+    @media (max-height: 420px), (max-width: 460px) {
+      #stats:has(+ #overlay:not(:empty)) { visibility: hidden; }
+    }
+    #stats.compact:not([hidden]) { display: grid; grid-template-columns: repeat(3, 1fr);
+      gap: 3px 10px; padding: 5px 9px; width: 228px; }
+    .compact .metric { grid-template-columns: auto; margin: 0; line-height: 13px; white-space: nowrap; }
+    .compact svg, .compact #name { display: none; }
+    .compact .metric b { font-size: 12px; }
+    @media (max-width: 316px) {
+      #stats.compact:not([hidden]) { grid-template-columns: repeat(2, 1fr); width: 146px; }
     }
     #status {
       position: absolute; inset: 0; z-index: 5; display: grid; place-items: center;
@@ -22,7 +60,9 @@
 </head>
 <body>
   <div id="map"></div>
-  <div id="overlay">Preparing 3D view…</div>
+  <nav id="tools" aria-label="3D map"></nav>
+  <section id="stats" title="Drag to move statistics"><div id="name"></div></section>
+  <div id="overlay"></div>
   <div id="status">Preparing 3D view…</div>
   <script src="maplibre-gl.js"></script>
   <script>
@@ -36,12 +76,132 @@
     let selectedTrack = -1;
     let slopeEnabled = false;
     let lastHoverMessage = '';
+    let measureLonLat = null; // green measure point, null = none
+    let measureText = '';     // "From meas. pt: ..." line supplied by the plugin for the hovered point
+    let lastOverlay = null;   // last hovered feature, to redraw the overlay when measureText arrives
     let interactionCleanup = null;
     const trackLayers = [];
     const pointLayerId = 'gpx-hit-points';
 
     function post(message) {
       if (window.chrome && window.chrome.webview) window.chrome.webview.postMessage(message);
+    }
+
+    const stats = document.getElementById('stats');
+    const icon = path => '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + path + '"/></svg>';
+    const keyCommand = key => event => post(['key', key.charCodeAt(0), +event.shiftKey, 0].join('|'));
+    function tool(title, path, action) {
+      const button = document.createElement('button');
+      button.title = title;
+      button.setAttribute('aria-label', title);
+      button.innerHTML = icon(path);
+      button.onclick = action;
+      document.getElementById('tools').append(button);
+      return button;
+    }
+    const mountain = 'M1 20l8-15 5 9 3-5 6 11ZM6 11l3 2 2-3';
+    const ascent = 'M2 18l7-8 4 4 9-10m-7 0h7v7';
+    const zoom = 'M3 10a7 7 0 1 0 14 0 7 7 0 1 0-14 0M15 15l6 6M7 10h6';
+    const initialPitch = configuration => configuration.model === 1 ? 55 : 62;
+    tool('Fit track (F)', 'M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6M8 12h8m-4-4v8', fitTrack);
+    tool('Zoom in', zoom + 'M10 7v6', () => map.zoomIn());
+    tool('Zoom out', zoom, () => map.zoomOut());
+    tool('Overhead / tilted view', 'M2 18l5-12h10l5 12ZM9 12h6', () =>
+      map.easeTo({ pitch: map.getPitch() > 1 ? 0 : initialPitch(payload), duration: 300 }));
+    let statsEnabled = true;
+    const card = tool('Track statistics', 'M3 3v18h18M8 16v-5m5 5V5m5 11V8', () => {
+      statsEnabled = stats.hidden;
+      showCard(statsEnabled);
+      if (statsEnabled) moveCard(stats.offsetLeft, stats.offsetTop);
+    });
+
+    function showCard(visible) {
+      stats.hidden = !visible;
+      card.setAttribute('aria-pressed', String(visible));
+    }
+
+    function moveCard(x, y) {
+      const bounds = map.getContainer().getBoundingClientRect();
+      stats.style.left = Math.max(bounds.left + 4, Math.min(x, bounds.right - stats.offsetWidth - 4)) + 'px';
+      stats.style.top = Math.max(bounds.top + 4, Math.min(y, bounds.bottom - stats.offsetHeight - 4)) + 'px';
+    }
+
+    let drag = null;
+    stats.addEventListener('pointerdown', event => {
+      if (event.button !== 0 || drag) return;
+      stats.setPointerCapture(event.pointerId);
+      drag = { id: event.pointerId, dx: event.clientX - stats.offsetLeft, dy: event.clientY - stats.offsetTop };
+      event.preventDefault();
+    });
+    stats.addEventListener('pointermove', event => {
+      if (drag && drag.id === event.pointerId) moveCard(event.clientX - drag.dx, event.clientY - drag.dy);
+    });
+    stats.addEventListener('lostpointercapture', () => { drag = null; });
+
+    // Test the actual rendered lines after the camera and terrain settle.
+    // MapLibre query coordinates are relative to the map, excluding the toolbar.
+    function placeCard() {
+      if (!statsEnabled) return;
+      showCard(true);
+      const { left, top, width, height } = map.getContainer().getBoundingClientRect();
+      const layers = [...trackLayers, 'gpx-landmarks', 'gpx-labels'];
+      const small = width <= 420 || height <= 294;
+      for (const compact of small ? [true] : [false, true]) {
+        stats.classList.toggle('compact', compact);
+        const w = stats.offsetWidth, h = stats.offsetHeight;
+        const right = width - w - 12, bottom = height - h - 36;
+        if (right < 12 || bottom < 12) continue;
+        const upper = compact ? 8 : 12;
+        for (const [x, y] of [[12, upper], [12, bottom], [right - 40, upper], [right, bottom - 36],
+                              [right / 2, upper], [right / 2, bottom], [12, bottom / 2], [right, bottom / 2]]) {
+          if (x < 12 || y < upper || (x + w > width - 48 && y < 86) ||
+              (x + w > width - 140 && y + h > height - 70)) continue;
+          if (!map.queryRenderedFeatures([[x - 6, y - 6], [x + w + 6, y + h + 6]], { layers }).length) {
+            moveCard(left + x, top + y);
+            return;
+          }
+        }
+      }
+      // Keep the toolbar toggle available if even the compact card would obscure the route.
+      showCard(false);
+    }
+    const labels = tool('Map labels', 'M5 22V3c5-4 9 4 15 0v11c-6 4-10-4-15 0', () => {
+      const visible = labels.getAttribute('aria-pressed') !== 'true';
+      labels.setAttribute('aria-pressed', String(visible));
+      map.setLayoutProperty('gpx-labels', 'visibility', visible ? 'visible' : 'none');
+    });
+    labels.setAttribute('aria-pressed', 'true');
+    tool('Elevation profile (E)', mountain, keyCommand('E'));
+    const slope = tool('Slope colours (S)', ascent, keyCommand('S'));
+    tool('Track information (I)', 'M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M11 11h1v6m-1 0h2m-1-10v.5', keyCommand('I'));
+    tool('Return to 2D (D)', 'M10 5l-7 7 7 7M3 12h18', keyCommand('D'));
+    const layers = tool('Next map (T) - Shift for previous', 'M2 7l10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5', keyCommand('T'));
+    layers.id = 'layers';
+    document.body.append(layers);
+
+    function showStats(tracks) {
+      const total = field => tracks.reduce((sum, t) => sum + t[field], 0);
+      const elapsed = total('elapsed');
+      const moving = Math.round(total('moving'));
+      const time = [Math.floor(moving / 3600), Math.floor(moving / 60) % 60, moving % 60]
+        .map(n => String(n).padStart(2, '0')).join(':');
+      const peak = tracks.reduce((best, t) => t.peak && (!best || t.peak[2] > best[2]) ? t.peak : best, null);
+      document.getElementById('name').textContent = tracks.length === 1 ? tracks[0].name : payload.name;
+      stats.querySelectorAll('.metric').forEach(row => row.remove());
+      for (const [path, title, value] of [
+        ['M12 22S4 14 4 9a8 8 0 1 1 16 0c0 5-8 13-8 13ZM9 9a3 3 0 1 0 6 0 3 3 0 1 0-6 0', 'Distance', (total('distance') / 1000).toFixed(2) + ' km'],
+        [ascent, 'Ascent', Math.round(total('ascent')) + ' m'],
+        ['M2 6l7 8 4-4 9 10m-7 0h7v-7', 'Descent', Math.round(total('descent')) + ' m'],
+        [mountain, 'Highest', peak ? Math.round(peak[2]) + ' m' : 'N/A'],
+        ['M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M12 6v6l4 2', 'Moving', elapsed ? time : 'N/A'],
+        ['M4 19a10 10 0 1 1 16 0ZM12 15l5-7M6 12h1m5-6v1', 'Avg speed', elapsed ? (3.6 * total('timedDistance') / elapsed).toFixed(1) + ' km/h' : 'N/A']
+      ]) {
+        const row = document.createElement('div');
+        row.className = 'metric';
+        row.innerHTML = icon(path) + '<span>' + title + '</span><b></b>';
+        row.lastChild.textContent = value;
+        stats.append(row);
+      }
     }
 
     function escapeText(value) {
@@ -74,7 +234,8 @@
       if (!slopeEnabled || points.length < 2) return fallback;
       const expression = ['interpolate', ['linear'], ['line-progress'], 0, fallback];
       const stride = Math.max(1, Math.ceil(points.length / 96));
-      for (let i = stride; i < points.length; i += stride) {
+      // MapLibre requires strictly increasing stops. The final stop is added below.
+      for (let i = stride; i < points.length - 1; i += stride) {
         const previous = points[Math.max(0, i - stride)];
         const current = points[i];
         const horizontal = Math.max(1, distanceMetres(previous, current));
@@ -86,6 +247,9 @@
     }
 
     function disposeMap() {
+      lastOverlay = null;
+      measureText = '';
+      measureLonLat = null;
       if (interactionCleanup) {
         interactionCleanup();
         interactionCleanup = null;
@@ -228,47 +392,182 @@
         }
       });
 
+      // Green measure point: same size as the highlight above, outline only so the track colour stays visible.
+      map.addSource('gpx-measure', { type: 'geojson', data: measureFeatures() });
+      map.addLayer({
+        id: 'gpx-measure-layer', type: 'circle', source: 'gpx-measure',
+        paint: {
+          'circle-radius': payload.hoverRadius, 'circle-color': '#fff',
+          'circle-stroke-color': '#009933', 'circle-stroke-width': 2,
+          'circle-opacity': 0,
+          'circle-stroke-opacity': ['get', 'opacity']
+        }
+      });
+
       applyTrackSelection();
     }
 
+    function measureFeatures() {
+      const first = payload.tracks.length && payload.tracks[0].points.length ? payload.tracks[0].points[0] : null;
+      const at = measureLonLat || (first ? [first[0], first[1]] : null);
+      return {
+        type: 'FeatureCollection',
+        features: at ? [{ type: 'Feature', properties: { opacity: measureLonLat ? 1 : 0 }, geometry: { type: 'Point', coordinates: at } }] : []
+      };
+    }
+
+    // Local icon textures let MapLibre place and declutter text on the terrain
+    // without requiring a glyph server. Reuse slots when the selection changes.
+    function showLabels(tracks) {
+      const features = [];
+      function label(point, title, waypoint = false) {
+        const id = 'label-' + features.length;
+        const canvas = document.createElement('canvas');
+        canvas.width = 224;
+        canvas.height = 72;
+        const ctx = canvas.getContext('2d');
+        ctx.scale(2, 2);
+        ctx.font = 'bold 12px "Segoe UI", sans-serif';
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = 'white';
+        ctx.fillStyle = '#17212b';
+        const lines = [title.length > 18 ? title.slice(0, 17) + '\u2026' : title];
+        if (point[2] || !waypoint) lines.push(Math.round(point[2]) + ' m');
+        lines.forEach((text, i) => {
+          ctx.strokeText(text, 2, 15 + i * 14, 108);
+          ctx.fillText(text, 2, 15 + i * 14, 108);
+        });
+        const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        if (map.hasImage(id)) map.updateImage(id, image);
+        else map.addImage(id, image, { pixelRatio: 2 });
+        features.push({ type: 'Feature', properties: { id, waypoint },
+          geometry: { type: 'Point', coordinates: point.slice(0, 2) } });
+      }
+      if (tracks.length === 1 && tracks[0].points.length) {
+        const { points, peak } = tracks[0];
+        const start = points[0], finish = points[points.length - 1];
+        const loop = distanceMetres(start, finish) < 15;
+        label(start, loop ? 'Start / Finish' : 'Start');
+        if (!loop) label(finish, 'Finish');
+        if (peak && distanceMetres(peak, start) > 1 && distanceMetres(peak, finish) > 1)
+          label(peak, 'High');
+      }
+      // Bound the texture atlas even for files with thousands of waypoints.
+      for (const point of payload.waypoints) {
+        if (features.length >= 64) break;
+        if (point[3]) label(point, point[3], true);
+      }
+      const data = { type: 'FeatureCollection', features };
+      if (map.getSource('landmarks')) {
+        map.getSource('landmarks').setData(data);
+        return;
+      }
+      map.addSource('landmarks', { type: 'geojson', data });
+      map.addLayer({ id: 'gpx-landmarks', type: 'circle', source: 'landmarks',
+        filter: ['==', ['get', 'waypoint'], false],
+        paint: { 'circle-radius': 4, 'circle-color': 'white',
+          'circle-stroke-width': 2, 'circle-stroke-color': '#17212b' }
+      }, 'gpx-waypoints-layer');
+      map.addLayer({ id: 'gpx-labels', type: 'symbol', source: 'landmarks',
+        layout: { 'icon-image': ['get', 'id'], 'icon-anchor': 'left', 'icon-offset': [8, 0],
+          visibility: labels.getAttribute('aria-pressed') === 'true' ? 'visible' : 'none' }
+      }, 'gpx-waypoints-layer');
+    }
+
     function applyTrackSelection() {
-      if (!map || !map.isStyleLoaded()) return;
+      if (!map || !map.getLayer(pointLayerId)) return;
       trackLayers.forEach((layerId, index) => {
         map.setLayoutProperty(layerId, 'visibility', selectedTrack < 0 || selectedTrack === index ? 'visible' : 'none');
       });
-      if (map.getLayer(pointLayerId)) {
-        map.setFilter(pointLayerId, selectedTrack < 0 ? null : ['==', ['get', 'track'], selectedTrack]);
-      }
-      const track = selectedTrack >= 0 ? payload.tracks[selectedTrack] : null;
-      document.getElementById('overlay').textContent = track ? track.summary : payload.summary;
+      map.setFilter(pointLayerId, selectedTrack < 0 ? null : ['==', ['get', 'track'], selectedTrack]);
+      const tracks = selectedTrack >= 0 ? [payload.tracks[selectedTrack]] : payload.tracks;
+      showStats(tracks);
+      showLabels(tracks);
+      updateOverlay(null);
     }
 
     function updateOverlay(feature, lngLat) {
+      lastOverlay = feature ? { feature, lngLat } : null;
       if (!feature) {
-        const track = selectedTrack >= 0 ? payload.tracks[selectedTrack] : null;
-        document.getElementById('overlay').textContent = track ? track.summary : payload.summary;
+        document.getElementById('overlay').textContent = '';
         return;
       }
       const p = feature.properties;
       const speed = Number(p.speed) >= 0 ? ` | ${Number(p.speed).toFixed(1)} km/h` : '';
       const time = p.time ? `\n${new Date(Number(p.time) * 1000).toLocaleString()}` : '';
+      const measure = measureText ? `\n${measureText}` : '';
       document.getElementById('overlay').textContent =
-        `${escapeText(p.name)}\n${lngLat.lat.toFixed(6)}, ${lngLat.lng.toFixed(6)} | ${Number(p.elevation).toFixed(1)} m${speed}${time}`;
+        `${escapeText(p.name)}\n${lngLat.lat.toFixed(6)}, ${lngLat.lng.toFixed(6)} | ${Number(p.elevation).toFixed(1)} m${speed}${time}${measure}`;
     }
+
+    window.gpxSetRange = function(track, first, last, start, end) {
+      if (!map || !map.getLayer(pointLayerId)) return;
+      const features = [];
+      if (payload.tracks[track] && first >= 0) {
+        const add = (type, coordinates) => features.push({
+          type: 'Feature', properties: {}, geometry: { type, coordinates }
+        });
+        add('Point', start);
+        if (last > first) {
+          const line = [start];
+          for (const point of payload.tracks[track].points) {
+            if (point[4] > first && point[4] < last) line.push(point.slice(0, 2));
+          }
+          line.push(end);
+          add('LineString', line);
+          add('Point', end);
+        }
+      }
+      const data = { type: 'FeatureCollection', features };
+      const source = map.getSource('gpx-range');
+      if (source) return source.setData(data);
+      if (!features.length) return;
+
+      const colour = /^#?([0-9a-f]{6})$/i.exec((payload.selectionColor || '').trim());
+      const edge = colour ? '#' + colour[1] : '#ffffff';
+      const fill = '#006bac';
+      map.addSource('gpx-range', { type: 'geojson', data });
+      for (const [id, color, extra] of [['gpx-range-edge', edge, 6], ['gpx-range-line', fill, 3]]) {
+        map.addLayer({ id, type: 'line', source: 'gpx-range',
+          filter: ['==', ['geometry-type'], 'LineString'],
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
+          paint: { 'line-color': color, 'line-width': payload.lineWidth + extra }
+        }, pointLayerId);
+      }
+      map.addLayer({ id: 'gpx-range-ends', type: 'circle', source: 'gpx-range',
+        filter: ['==', ['geometry-type'], 'Point'],
+        paint: { 'circle-radius': 5, 'circle-color': fill, 'circle-stroke-width': 2, 'circle-stroke-color': edge }
+      }, pointLayerId);
+    };
 
     function wireInteractions() {
       const canvas = map.getCanvas();
       let modifierDrag = null;
+      let modifierClick = false;
+      const moved = event => Math.hypot(event.clientX - modifierDrag.x, event.clientY - modifierDrag.y) >= 4;
 
-      const finishModifierDrag = () => {
+      const finishModifierDrag = event => {
         if (!modifierDrag) return;
+        if (event.type === 'mouseup' && event.button !== 0) return;
+        if (event.type === 'mouseup' && modifierDrag.ctrl && !modifierDrag.rotating && !moved(event)) {
+          const rect = canvas.getBoundingClientRect();
+          const feature = pointAt({ point: [modifierDrag.x - rect.left, modifierDrag.y - rect.top] });
+          if (feature) post(['range', feature.properties.track, feature.properties.point].join('|'));
+        }
         modifierDrag = null;
         canvas.style.cursor = '';
       };
       const startModifierDrag = event => {
-        if (event.button !== 0 || (!event.ctrlKey && !event.shiftKey)) return;
+        if (event.button !== 0) return;
+        // The browser may still emit a click after a captured modifier gesture.
+        modifierClick = event.ctrlKey || event.shiftKey;
+        if (!modifierClick) return;
         modifierDrag = {
           x: event.clientX, y: event.clientY,
+          ctrl: event.ctrlKey, rotating: false,
+          // Otherwise jumpTo resamples the DEM and shifts the pivot during rotation.
+          elevation: map.getCenterElevation(),
           bearing: map.getBearing(), pitch: map.getPitch()
         };
         canvas.style.cursor = 'grabbing';
@@ -277,12 +576,15 @@
       };
       const moveModifierDrag = event => {
         if (!modifierDrag) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (!modifierDrag.rotating && !moved(event)) return;
+        modifierDrag.rotating = true;
         map.jumpTo({
+          elevation: modifierDrag.elevation,
           bearing: modifierDrag.bearing + (event.clientX - modifierDrag.x) * 0.45,
           pitch: Math.max(0, Math.min(85, modifierDrag.pitch - (event.clientY - modifierDrag.y) * 0.35))
         });
-        event.preventDefault();
-        event.stopImmediatePropagation();
       };
       const handleKey = event => {
         const key = event.key;
@@ -291,6 +593,7 @@
         } else if (key === 'u' || key === 'U') {
           map.easeTo({ pitch: 0, duration: 250 });
         } else if (event.code === 'Space') {
+          if (event.target.closest('button')) return;
           map.stop();
         } else {
           const upper = key.length === 1 ? key.toUpperCase() : key;
@@ -318,13 +621,14 @@
         canvas.removeEventListener('mouseleave', clearHoverOnLeave);
       };
 
+      const pointAt = event => map.queryRenderedFeatures(event.point, { layers: [pointLayerId] })[0];
       map.on('mousemove', event => {
-        const hits = map.queryRenderedFeatures(event.point, { layers: [pointLayerId] });
-        const feature = hits.length ? hits[0] : null;
+        const feature = pointAt(event);
         map.getCanvas().style.cursor = feature ? 'pointer' : '';
         if (feature) {
           const key = `hover|${feature.properties.track}|${feature.properties.point}`;
           if (key !== lastHoverMessage) {
+            measureText = '';
             lastHoverMessage = key;
             post(key);
           }
@@ -348,15 +652,21 @@
       canvas.addEventListener('mouseleave', clearHoverOnLeave);
 
       map.on('click', event => {
-        const hits = map.queryRenderedFeatures(event.point, { layers: [pointLayerId] });
-        if (!hits.length) return;
-        const feature = hits[0];
+        if (modifierClick) return;
+        const feature = pointAt(event);
+        if (!feature) return post('select|-1|-1');
         post(`select|${feature.properties.track}|${feature.properties.point}`);
       });
 
       map.on('contextmenu', event => {
         event.preventDefault();
-        post('context');
+        const feature = pointAt(event);
+        const { track, point } = feature ? feature.properties : { track: -1, point: -1 };
+        // A native popup can take mouse input without firing canvas mouseleave.
+        clearHoverOnLeave();
+        // The WebView client includes the toolbar. Map-local coordinates do not.
+        const { clientX, clientY } = event.originalEvent;
+        post(['context', track, point, Math.floor(clientX), Math.floor(clientY), innerWidth, innerHeight].join('|'));
       });
 
       map.on('moveend', () => {
@@ -406,17 +716,18 @@
       payload = configuration;
       selectedTrack = configuration.selectedTrack;
       slopeEnabled = configuration.slopeEnabled;
+      slope.setAttribute('aria-pressed', String(slopeEnabled));
       document.getElementById('status').textContent = 'Loading map and terrain…';
 
       map = new maplibregl.Map({
         container: 'map', style: createStyle(configuration),
         center: configuration.center, zoom: configuration.zoom,
-        pitch: configuration.model === 1 ? 55 : 62, bearing: 0, maxPitch: 85,
+        pitch: initialPitch(configuration), bearing: 0, maxPitch: 85,
         pixelRatio: 1, attributionControl: true, maxTileCacheSize: 16, maxTileCacheZoomLevels: 2,
         cancelPendingTileRequestsWhileZooming: true, fadeDuration: 0, collectResourceTiming: false
       });
-      map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
-      map.addControl(new maplibregl.ScaleControl({ maxWidth: 120, unit: 'metric' }), 'bottom-left');
+      map.addControl(new maplibregl.NavigationControl({ visualizePitch: true, showZoom: false }), 'top-right');
+      map.addControl(new maplibregl.ScaleControl({ maxWidth: 120, unit: 'metric' }), 'bottom-right');
 
       // A raster-dem source routinely has occasional individual tile fetch
       // failures (edge-of-coverage tiles, transient network blips) while the
@@ -461,6 +772,11 @@
           // the first real camera movement or window resize.
           map.once('idle', () => {
             map.once('idle', () => {
+              placeCard();
+              map.on('resize', () => {
+                if (innerWidth <= 460 || innerHeight <= 294) stats.classList.add('compact');
+                if (!stats.hidden) moveCard(stats.offsetLeft, stats.offsetTop);
+              });
               document.getElementById('status').style.display = 'none';
               initialLoadComplete = true;
               post('ready');
@@ -478,12 +794,16 @@
     window.addEventListener('beforeunload', disposeMap);
     window.gpxFit = fitTrack;
     window.gpxSelectTrack = function(index) {
+      lastOverlay = null;
+      lastHoverMessage = '';
+      measureText = '';
       selectedTrack = Number(index);
       applyTrackSelection();
       fitTrack();
     };
     window.gpxSetSlope = function(enabled) {
       slopeEnabled = Boolean(enabled);
+      slope.setAttribute('aria-pressed', String(slopeEnabled));
       if (!map || !payload) return;
       payload.tracks.forEach((track, index) => {
         const layer = trackLayers[index];
@@ -505,6 +825,23 @@
 
       if (focus) map.easeTo({ center: [lon, lat], zoom: Math.max(map.getZoom(), 15), duration: 350 });
       return true;
+    };
+    window.gpxSetMeasurePoint = function(visible, lon, lat) {
+      measureLonLat = visible ? [lon, lat] : null;
+      measureText = '';
+      if (lastOverlay) {
+        updateOverlay(lastOverlay.feature, lastOverlay.lngLat);
+        if (lastHoverMessage) post(lastHoverMessage);
+      }
+      const source = map && map.getSource('gpx-measure');
+      if (!source) return;
+      source.setData(measureFeatures());
+      map.triggerRepaint();
+    };
+    window.gpxSetMeasureText = function(track, point, text) {
+      if (lastHoverMessage !== `hover|${track}|${point}`) return;
+      measureText = String(text);
+      if (lastOverlay) updateOverlay(lastOverlay.feature, lastOverlay.lngLat);
     };
     window.gpxClearHighlight = function() {
       const source = map && map.getSource('gpx-highlight');

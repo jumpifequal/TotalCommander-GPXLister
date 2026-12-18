@@ -1,3 +1,4 @@
+#include "TrackTiming.h"
 #include <windows.h>
 #include <windowsx.h>
 #include <d2d1.h>
@@ -18,6 +19,7 @@
 #include <shlwapi.h>
 
 #define TILE_READY_MSG (WM_APP+1)
+#define TIMER_IMPORT_WARNING 2
 #define TIMER_DOWNLOAD 1 // Timer ID for download retries
 
 // Context menu command identifiers. Each constant is commented for traceability.
@@ -31,6 +33,10 @@
 #define ID_CTX_PRINTSCREEN          40009 // Copy current Lister view to clipboard (keyboard: Ctrl+C/Ctrl+Ins)
 #define ID_CTX_ADD_TRACK_FILE       40010 // Append additional GPX/FIT/KML/KMZ files to this temporary view
 #define ID_CTX_TOGGLE_3D            40011 // Toggle the preferred 3D renderer (keyboard: D)
+// Measure-from-here feature requested, designed and developed by JOUBE (Total Commander forum).
+#define ID_CTX_MEASURE_FROM_HERE    40012 // Set the measure point at the track point under the cursor (INI: showMeasureFromHereMenuOption)
+#define ID_CTX_REMOVE_MEASURE       40013 // Remove the measure point
+#define ID_CTX_MEASURE_SUMMARY      40014 // Track summary dialog from the measure point to the point under the cursor
 #define ID_CTX_MAP_STYLE_BASE       40100 // First dynamic map style command identifier
 #define GPXLISTER_QUERY_RENDER_MODE (WM_APP + 30) // Harness probe: 0=2D, 1=loading, 11/12=ready model
 #define GPXLISTER_QUERY_SYNC_STATE  (WM_APP + 31) // Harness probe: selected/guide/hover state bits.
@@ -314,6 +320,7 @@ struct TrackStats {
 struct Track {
     std::wstring name;           // Track name extracted from the GPX file
     std::vector<GpxPoint> pts;
+    std::vector<double> cumElapsed; // Valid intervals only, for constant-time hover measurements.
     std::vector<double> cumDist; // Cumulative distance at each point
     std::vector<double> speed; // Speed at each point in km/h
     TrackStats stats;
@@ -450,6 +457,8 @@ static MapOrderValidation ValidateMapTypeOrder(const Options& opt) {
 
 struct State {
     HWND hwnd = nullptr, parent = nullptr;
+    std::wstring loadError;
+    HWND importWarning = nullptr;
     std::vector<Track> tracks;
     std::vector<GpxWaypoint> waypoints; //Container for waypoints
     double minLat = 0, maxLat = 0, minLon = 0, maxLon = 0;
@@ -472,11 +481,20 @@ struct State {
     double totalDist = 0, totalAsc = 0, totalDesc = 0; // overall stats
     double minE = 1e6, maxE = -1e6; // Cached elevation bounds
 
+    struct Range {
+        int track = -1, first = -1, last = -1;
+        bool pending() const { return first >= 0 && last < 0; }
+    } range;
+    bool tcDark = false;
+    bool darkMap = false;
     int hoverTrackIdx = -1; // Index of the track containing the hovered point
     int hoverPointIdx = -1; // Index of the point within that track
     int selectedPointTrackIdx = -1; // Last canonical point, retained only for cross-view hover handoff.
     int selectedPointIdx = -1;
     bool selectedPointGuideVisible = false; // Whether the handoff/selection indicator is currently visible.
+    int measureTrackIdx = -1; // Track containing the measure point, -1 = none.
+    int measurePointIdx = -1;
+    bool draggingMeasure = false; // Green measure point line in the profile is being dragged.
     int renderedHighlightTrackIdx = -1; // Last marker index acknowledged by the 3D web renderer.
     int renderedHighlightPointIdx = -1;
     POINT mousePos = { 0, 0 }; // Persist mouse position for OnPaint (Physical Coords)
@@ -538,6 +556,19 @@ static const wchar_t* CurrentMapEndpoint(const State& s) {
     return MapTypeEndpoint(s.opt, s.mapTypeOrder[(size_t)index]);
 }
 
+static void UpdateMapTheme(State& s) {
+    switch (s.opt.colorTheme) {
+    case 1: s.darkMap = false; break;
+    case 2: s.darkMap = true; break;
+    case 3: s.darkMap = s.tcDark; break;
+    default:
+        DWORD light = 1, bytes = sizeof(light);
+        s.darkMap = RegGetValueW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &bytes) == ERROR_SUCCESS && !light;
+    }
+}
+
 static void ApplyMapTypeIndex(State& s, int index) {
     if (s.mapTypeOrder.empty()) return;
     const int count = (int)s.mapTypeOrder.size();
@@ -567,6 +598,7 @@ struct TrackInfoSummary {
     double startTimeUnix = 0.0;
     double endTimeUnix = 0.0;
     double elapsedSeconds = 0.0;
+    TrackTiming timing;
     bool hasTimeGaps = false;
     size_t waypointCount = 0;
     size_t trackCount = 0;
@@ -896,20 +928,16 @@ static std::wstring BuildKmlCommandLine(const std::wstring& converter, const wch
     return QuoteArg(converter) + L" " + QuoteArg(kmlPath) + L" " + QuoteArg(outGpxPath) + L" " + tmpl;
 }
 
-static void ShowKmlError(HWND parent, const std::wstring& text) {
-    MessageBoxW(parent, text.c_str(), L"GPXLister KML conversion error", MB_OK | MB_ICONERROR);
-}
-
-static bool ConvertKmlToGpx(HWND parent, const wchar_t* kmlPath, const Options& opt, std::wstring& outGpxPath, std::wstring& outTempDir) {
+static bool ConvertKmlToGpx(std::wstring& error, const wchar_t* kmlPath, const Options& opt, std::wstring& outGpxPath, std::wstring& outTempDir) {
     outGpxPath = BuildTempGpxPath(kmlPath, outTempDir);
     if (outGpxPath.empty()) {
-        ShowKmlError(parent, L"Unable to create a temporary directory for KML conversion.");
+        error = L"Unable to create a temporary directory for KML conversion.";
         return false;
     }
 
     std::wstring converter = ResolveKmlConverterPath(opt);
     if (converter.empty() || !FileExists(converter)) {
-        ShowKmlError(parent, L"Unable to find KML converter. Check kmlConverter in GPXLister.ini.");
+        error = L"Unable to find KML converter. Check kmlConverter in GPXLister.ini.";
         DeleteFileW(outGpxPath.c_str());
         RemoveDirectoryW(outTempDir.c_str());
         outGpxPath.clear();
@@ -931,7 +959,7 @@ static bool ConvertKmlToGpx(HWND parent, const wchar_t* kmlPath, const Options& 
     if (!CreateProcessW(converter.c_str(), cmdline.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         wchar_t msg[1024]{};
         swprintf(msg, 1024, L"Unable to start KML converter:\n%s\n\nWin32 error: %lu", converter.c_str(), (unsigned long)GetLastError());
-        ShowKmlError(parent, msg);
+        error = msg;
         DeleteFileW(outGpxPath.c_str());
         RemoveDirectoryW(outTempDir.c_str());
         outGpxPath.clear();
@@ -949,7 +977,7 @@ static bool ConvertKmlToGpx(HWND parent, const wchar_t* kmlPath, const Options& 
         RemoveDirectoryW(outTempDir.c_str());
         outGpxPath.clear();
         outTempDir.clear();
-        ShowKmlError(parent, L"KML conversion timed out.");
+        error = L"KML conversion timed out.";
         return false;
     }
 
@@ -961,7 +989,7 @@ static bool ConvertKmlToGpx(HWND parent, const wchar_t* kmlPath, const Options& 
     if (wait != WAIT_OBJECT_0 || exitCode != 0 || !FileExists(outGpxPath)) {
         wchar_t msg[1024]{};
         swprintf(msg, 1024, L"KML conversion failed.\n\nConverter exit code: %lu", (unsigned long)exitCode);
-        ShowKmlError(parent, msg);
+        error = msg;
         DeleteFileW(outGpxPath.c_str());
         RemoveDirectoryW(outTempDir.c_str());
         outGpxPath.clear();
@@ -1030,13 +1058,11 @@ static bool ComputeTrackInfoSummary(const State& s, TrackInfoSummary& out) {
     }
     
     bool anyPoint = false;
-    bool anySpeed = false;
     bool anySlope = false;
     
-    double speedSum = 0.0;
-    size_t speedCount = 0;
+
     std::vector<double> speedSamples;
-    double elapsedSecondsSum = 0.0;
+
     
     double minEle = 1e18;
     double maxEle = -1e18;
@@ -1089,38 +1115,20 @@ static bool ComputeTrackInfoSummary(const State& s, TrackInfoSummary& out) {
         for (size_t i = 0; i < t.speed.size(); ++i) {
             const double spd = t.speed[i];
             if (std::isfinite(spd) && spd > 0.0) {
-                anySpeed = true;
                 if (spd < minSpeed) minSpeed = spd;
                 if (spd > maxSpeed) maxSpeed = spd;
-                speedSum += spd;
-                speedCount++;
+
                 if (spd > 0.5 && spd <= ID_MAX_CYCLING_SPEED) {
                     speedSamples.push_back(spd);
                 }
             }        
         }
 
+        out.timing.beginSegment();
         for (size_t i = 1; i < t.pts.size(); ++i) {
-            const double tPrev = t.pts[i - 1].time;
-            const double tCurr = t.pts[i].time;
-            const double dt = tCurr - tPrev;
-            if (!(tPrev > 0.0 && tCurr > 0.0 && dt > 0.0)) {
-                continue;
-            }
-            const double d = (i < t.cumDist.size()) ? (t.cumDist[i] - t.cumDist[i - 1]) : GetDistance(t.pts[i - 1], t.pts[i]);
-            if (!(d >= 0.0)) {
-                continue;
-            }
-            const double speedKmh = (dt > 0.0) ? (d / dt * 3.6) : 0.0;
-            const bool plausibleMovingSegment = (dt <= 600.0) || (d > 50.0 && speedKmh <= ID_MAX_CYCLING_SPEED);
-            if (plausibleMovingSegment) {
-                elapsedSecondsSum += dt;
-            }
-            else if (dt > 600.0) {
-                out.hasTimeGaps = true;
-            }
+            out.timing.add(t.pts[i-1].time, t.pts[i].time, t.cumDist[i] - t.cumDist[i-1], s.opt.timeGapThresholdSec);
         }
-        
+
         std::vector<double> medianEle;
         BuildElevationMedian3(t, medianEle);
         if (medianEle.size() == t.pts.size() && t.pts.size() >= 2) {
@@ -1222,9 +1230,10 @@ static bool ComputeTrackInfoSummary(const State& s, TrackInfoSummary& out) {
     out.maxEleM = (maxEle > -1e17) ? maxEle : 0.0;
     out.startTimeUnix = globalStart;
     out.endTimeUnix = globalEnd;
-    out.elapsedSeconds = elapsedSecondsSum;
+    out.elapsedSeconds = out.timing.elapsed;
+    out.hasTimeGaps = out.timing.skipped && out.elapsedSeconds > 0;
     
-        if (anySpeed && speedCount > 0) {
+        if (out.elapsedSeconds > 0) {
             if (!speedSamples.empty()) {
                 out.minSpeedKmh = PercentileNearest(speedSamples, 0.02);
                 out.maxSpeedKmh = PercentileNearest(speedSamples, 0.985) * 1.25;
@@ -1234,7 +1243,7 @@ static bool ComputeTrackInfoSummary(const State& s, TrackInfoSummary& out) {
                 out.maxSpeedKmh = (maxSpeed > -1e17) ? maxSpeed : 0.0;
             }
             if (out.maxSpeedKmh > ID_MAX_CYCLING_SPEED) out.maxSpeedKmh = ID_MAX_CYCLING_SPEED;
-            out.avgSpeedKmh = (elapsedSecondsSum > 0.0) ? (out.distanceM / elapsedSecondsSum * 3.6) : (speedSum / (double)speedCount);
+            out.avgSpeedKmh = out.timing.timedDistance * 3.6 / out.elapsedSeconds;
             out.hasSpeed = true;
         }    
         if (anySlope) {
@@ -1251,6 +1260,7 @@ struct SummaryDialogModel {
     std::wstring title;
     std::wstring subtitle;
     std::wstring distance;
+    std::wstring moving, movingAvg, stopped, longest;
     std::wstring elapsed;
     std::wstring avgSpeed;
     std::wstring maxSpeed;
@@ -1333,7 +1343,7 @@ static LRESULT CALLBACK SummaryDialogWndProc(HWND hwnd, UINT msg, WPARAM wParam,
     case WM_CREATE:
     {
         CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-            ScaleDialogValue(hwnd, 616), ScaleDialogValue(hwnd, 408),
+            ScaleDialogValue(hwnd, 616), ScaleDialogValue(hwnd, 504),
             ScaleDialogValue(hwnd, 88), ScaleDialogValue(hwnd, 30),
             hwnd, (HMENU)IDOK, g_hInst, nullptr);
         return 0;
@@ -1381,6 +1391,8 @@ static LRESULT CALLBACK SummaryDialogWndProc(HWND hwnd, UINT msg, WPARAM wParam,
             DrawSummarySection(hdc, labelFont, smallValueFont, L"Sustained slope", model->slope, L"500 m robust range", ScaleDialogRect(hwnd, 378, 174, 704, 264));
             DrawSummarySection(hdc, labelFont, smallValueFont, L"Contents", model->tracks, model->waypoints, ScaleDialogRect(hwnd, 28, 284, 354, 374));
             DrawSummarySection(hdc, labelFont, smallValueFont, L"Time", model->start, model->end, ScaleDialogRect(hwnd, 378, 284, 704, 374));
+            DrawSummarySection(hdc, labelFont, smallValueFont, L"Moving", model->moving, model->movingAvg, ScaleDialogRect(hwnd, 28, 394, 354, 484));
+            DrawSummarySection(hdc, labelFont, smallValueFont, L"Stops", model->stopped, model->longest, ScaleDialogRect(hwnd, 378, 394, 704, 484));
         }
 
         DeleteObject(smallValueFont);
@@ -1418,7 +1430,7 @@ static bool ShowSummaryDialogWindow(HWND owner, SummaryDialogModel& model) {
     GetWindowRect(owner, &ownerRc);
     const UINT ownerDpi = GetWindowDpiSafe(owner);
     const int width = MulDiv(735, (int)ownerDpi, 96);
-    const int height = MulDiv(485, (int)ownerDpi, 96);
+    const int height = MulDiv(581, (int)ownerDpi, 96);
     const int x = ownerRc.left + ((ownerRc.right - ownerRc.left) - width) / 2;
     const int y = ownerRc.top + ((ownerRc.bottom - ownerRc.top) - height) / 2;
 
@@ -1445,15 +1457,44 @@ static bool ShowSummaryDialogWindow(HWND owner, SummaryDialogModel& model) {
     return true;
 }
 
+// Use the full smoothed profile at both ends so adjacent sections add up (JOUBE, #3).
+static void ComputeGainLoss(const Track& t, size_t first, size_t last, TrackStats& stats) {
+    std::vector<double> median, smooth;
+    BuildElevationMedian3(t, median);
+    BuildDistanceMovingAverage(t.cumDist, median, kElevationProfileSmoothingRadiusM, smooth);
+    if (smooth.size() != t.pts.size()) return;
+    for (size_t i = first + 1; i <= last; ++i) {
+        const double delta = smooth[i] - smooth[i-1];
+        if (delta > 0) stats.ascent += delta;
+        else if (delta < 0) stats.descent -= delta;
+    }
+}
+
 static void ShowTrackInfoDialog(State & s) {
+    State slice;
+    const bool range = s.range.last >= 0;
+    if (range) {
+        const auto& track = s.tracks[s.range.track];
+        const size_t first = s.range.first, last = s.range.last;
+        slice.opt = s.opt;
+        slice.tracks.emplace_back();
+        auto& section = slice.tracks.back();
+        section.pts.assign(track.pts.begin() + first, track.pts.begin() + last + 1);
+        section.speed.assign(track.speed.begin() + first, track.speed.begin() + last + 1);
+        section.speed.front() = 0;
+        for (size_t i = first; i <= last; ++i)
+            section.cumDist.push_back(track.cumDist[i] - track.cumDist[first]);
+        section.stats.distance = section.cumDist.back();
+        ComputeGainLoss(track, first, last, section.stats);
+    }
     TrackInfoSummary sum;
-    if (!ComputeTrackInfoSummary(s, sum)) {
+    if (!ComputeTrackInfoSummary(range ? slice : s, sum)) {
         MessageBoxW(s.hwnd, L"No track data available.", L"Track summary", MB_OK | MB_ICONINFORMATION);
         return;        
     }
     
     const bool allTracks = (s.selectedTrack < 0);
-    std::wstring selectionName = TrackDisplayName(s, allTracks ? -1 : s.selectedTrack);
+    std::wstring selectionName = TrackDisplayName(s, range ? s.range.track : s.selectedTrack);
     std::wstring title = L"Track summary";
     if (!selectionName.empty()) {
         title += L" - " + selectionName;
@@ -1514,6 +1555,20 @@ static void ShowTrackInfoDialog(State & s) {
 
     SummaryDialogModel model;
     model.title = selectionName.empty() ? L"Track summary" : selectionName;
+    if (range) swprintf(line0, 128, L"Selected points %d to %d", s.range.first + 1, s.range.last + 1);
+    auto duration = [&](double sec) -> std::wstring {
+        if (!sum.elapsedSeconds) return L"N/A";
+        return sec > 0 ? FormatDurationHhMmSs(sec) : L"00:00:00";
+    };
+    model.moving = L"Time: " + duration(sum.timing.moving);
+    model.stopped = L"Total: " + duration(sum.timing.stopped);
+    model.longest = L"Longest: " + duration(sum.timing.longest);
+    model.movingAvg = L"Average: N/A";
+    if (sum.timing.moving > 0) {
+        wchar_t avg[64];
+        swprintf(avg, 64, L"Average: %.1f km/h", 3.6 * sum.timing.movingDistance / sum.timing.moving);
+        model.movingAvg = avg;
+    }
     model.subtitle = sum.hasTimeGaps ? (std::wstring(line0) + L" - stitched timing") : line0;
     model.distance = line1;
     model.elapsed = durStr.empty() ? L"N/A" : durStr;
@@ -1523,10 +1578,10 @@ static void ShowTrackInfoDialog(State & s) {
     model.gainLoss = line7;
     model.slope = line6;
     model.tracks = trackLine;
-    model.waypoints = line5;
+    model.waypoints = range ? L"Points: " + std::to_wstring(s.range.last - s.range.first + 1) : std::wstring(line5);
     model.start = startStr.empty() ? L"Start: N/A" : (L"Start: " + startStr);
     if (sum.hasTimeGaps) {
-        model.end = L"Elapsed excludes large gaps";
+        model.end = L"Filtered intervals (gap > " + std::to_wstring(s.opt.timeGapThresholdSec) + L" s)";
     }
     else {
         model.end = endStr.empty() ? L"End: N/A" : (L"End: " + endStr);
@@ -1535,7 +1590,8 @@ static void ShowTrackInfoDialog(State & s) {
     if (!ShowSummaryDialogWindow(s.hwnd, model)) {
         std::wstring text = model.title + L"\r\n\r\n" + model.distance + L"\r\n" + model.elapsed + L"\r\n" +
             model.avgSpeed + L"\r\n" + model.maxSpeed + L"\r\n" + model.elevation + L"\r\n" +
-            model.gainLoss + L"\r\n" + model.slope;
+            model.gainLoss + L"\r\n" + model.slope + L"\r\nMoving: " + model.moving + L" " + model.movingAvg +
+            L"\r\nStops: " + model.stopped + L" " + model.longest;
         MessageBoxW(s.hwnd, text.c_str(), title.c_str(), MB_OK | MB_ICONINFORMATION);
     }
 }
@@ -1670,6 +1726,7 @@ static void ComputeBounds(State& s) {
     for (auto& t : s.tracks) {
         if (t.pts.empty()) continue;
 
+        t.cumElapsed.assign(t.pts.size(), 0.0);
         t.cumDist.clear(); t.cumDist.push_back(0);
         t.speed.clear();   t.speed.push_back(0.0);
         t.stats = { 0, 0, 0 };
@@ -1696,11 +1753,10 @@ static void ComputeBounds(State& s) {
                 t.cumDist.push_back(t.stats.distance);
 
                 double spd = 0.0;
-                // Avoid infinite speed on duplicate timestamps
-                if (tPrev > 0.0 && tCurr > 0.0 && tDiff > 0.001 && d > 0.0) {
-                    double raw = (d / tDiff) * 3.6;
-                    // Physics filter: discard Mach 1 speeds (GPS errors)
-                    if (raw < 1200.0) spd = raw;
+                t.cumElapsed[i] = t.cumElapsed[i-1];
+                if (TrackTiming::valid(tPrev, tCurr, d, s.opt.timeGapThresholdSec)) {
+                    t.cumElapsed[i] += tDiff;
+                    spd = (d / tDiff) * 3.6;
                 }
                 t.speed.push_back(spd);
             }
@@ -1731,22 +1787,7 @@ static void ComputeBounds(State& s) {
             t.speed = smooth;
         }
 
-        std::vector<double> medianEle;
-        std::vector<double> smoothEle;
-        BuildElevationMedian3(t, medianEle);
-        BuildDistanceMovingAverage(t.cumDist, medianEle, kElevationProfileSmoothingRadiusM, smoothEle);
-        if (smoothEle.size() == t.pts.size()) {
-            for (size_t i = 1; i < smoothEle.size(); ++i) {
-                const double eleDiff = smoothEle[i] - smoothEle[i - 1];
-                if (eleDiff > 0.0) {
-                    t.stats.ascent += eleDiff;
-                }
-                else if (eleDiff < 0.0) {
-                    t.stats.descent += -eleDiff;
-                }
-            }
-        }
-
+        ComputeGainLoss(t, 0, t.pts.size()-1, t.stats);
         s.totalDist += t.stats.distance;
         s.totalAsc += t.stats.ascent;
         s.totalDesc += t.stats.descent;
@@ -1782,6 +1823,7 @@ static bool IsPointInElevationProfile(const State& s, const D2D1_POINT_2F& dipPt
 
 // Implementation of FitToWindow corrected for selection filtering and high-DPI logic
 static void FitToWindow(State& s) {
+    if (!s.loadError.empty()) return;
     RECT rc; GetClientRect(s.hwnd, &rc);
 
     // Work in DIPs to ensure consistent layout across DPI settings
@@ -2094,6 +2136,10 @@ static void DrawTrack(const State& s) {
         const D2D1_COLOR_F baseCol = GetTrackColor(tIdx);
         s.brush->SetColor(baseCol);
 
+        double nextArrow = 70;
+        D2D1_COLOR_F highlight = D2D1::ColorF(D2D1::ColorF::White);
+        ParseHexColour(s.opt.selectionColor, highlight, 1.0f);
+        const bool selected = (int)tIdx == s.range.track;
         double slopeBucketStartDist = 0.0;
         double slopeBucketStartEle = 0.0;
         double slopeBucketRunningDist = 0.0;
@@ -2155,12 +2201,73 @@ static void DrawTrack(const State& s) {
 
                 s.brush->SetColor(slopeBucketColour);
             }
-            s.rt->DrawLine(D2D1::Point2F((float)x1, (float)y1), D2D1::Point2F((float)x2, (float)y2), s.brush, s.trackLineWidth, s.trackStrokeStyle);
+            const auto from = D2D1::Point2F((float)x1, (float)y1);
+            const auto to = D2D1::Point2F((float)x2, (float)y2);
+            const auto ink = D2D1::ColorF(0x172034);
+            if (selected && (int)i > s.range.first && (int)i <= s.range.last) {
+                s.brush->SetColor(ink);
+                s.rt->DrawLine(from, to, s.brush, s.trackLineWidth + 6, s.trackStrokeStyle);
+                s.brush->SetColor(highlight);
+                s.rt->DrawLine(from, to, s.brush, s.trackLineWidth + 3, s.trackStrokeStyle);
+                s.brush->SetColor(baseCol);
+            } else {
+                s.rt->DrawLine(from, to, s.brush, s.trackLineWidth, s.trackStrokeStyle);
+            }
+            if (!s.opt.directionArrows) continue;
+            const double len = std::hypot(x2-x1, y2-y1);
+            if (len >= nextArrow) {
+                const float dx = (float)((x2-x1)/len), dy = (float)((y2-y1)/len);
+                // Skip off-screen runs in a single step at high zoom.
+                const double visible = std::hypot(mapWidth, mapH) + 16;
+                const double origin = std::hypot(x1-dipOffset, y1);
+                nextArrow += 140 * (std::max)(0.0, std::ceil((origin-visible-nextArrow)/140));
+                for (; nextArrow <= len && nextArrow <= origin+visible; nextArrow += 140) {
+                    const float x = (float)(x1 + dx*nextArrow), y = (float)(y1 + dy*nextArrow);
+                    if (x < dipOffset || x > dipRight || y < 0 || y > mapH) continue;
+                    for (int pass = 0; pass < 2; ++pass) {
+                        s.brush->SetColor(pass ? ink : D2D1::ColorF(D2D1::ColorF::White));
+                        for (float side : {-4.f, 4.f})
+                            s.rt->DrawLine(D2D1::Point2F(x-4*dx-side*dy, y-4*dy+side*dx),
+                                D2D1::Point2F(x+4*dx, y+4*dy), s.brush, pass ? 2.f : 4.f);
+                    }
+                }
+                s.brush->SetColor(baseCol);
+                if (nextArrow <= len) nextArrow += 140 * (1 + std::floor((len-nextArrow)/140));
+            }
+            nextArrow -= len;
+        }
+        if (selected) {
+            for (int index : {s.range.first, s.range.last}) {
+                if (index < 0) continue;
+                const auto& p = t.pts[index];
+                auto marker = D2D1::Ellipse(D2D1::Point2F(
+                    (float)(lon2x(p.lon, s.zoom)-s.cx+mapWidth/2+dipOffset),
+                    (float)(lat2y(p.lat, s.zoom)-s.cy+centerY)), 6, 6);
+                s.brush->SetColor(highlight);
+                s.rt->FillEllipse(marker, s.brush);
+                s.brush->SetColor(D2D1::ColorF(0x172034));
+                s.rt->DrawEllipse(marker, s.brush, 2);
+            }
         }
     }
 }
 
 // Elevation Rendering Function. Complete segmented multi-colour Elevation Profile with Gap Prevention.
+// Keep curves, guides, measurement and hit testing on the same distance axis.
+static float ProfilePlotWidth(const State& s, float width) {
+    const float right = s.terrain3dActive && s.showSpeedProfile && width >= 240 ? 48.0f : 10.0f;
+    return width - (50.0f + right);
+}
+
+static size_t HighestPointIndex(const Track& track) {
+    size_t peak = track.pts.size();
+    for (size_t i = 0; i < track.pts.size(); ++i) {
+        if (std::isfinite(track.pts[i].ele) &&
+            (peak == track.pts.size() || track.pts[i].ele > track.pts[peak].ele)) peak = i;
+    }
+    return peak;
+}
+
 static void DrawElevationProfile(State& s) {
     // Safety check: ensure we have a valid render target and data
     if (!IsProfileVisible(s) || !s.rt || !s.tf || s.tracks.empty()) return;
@@ -2237,8 +2344,24 @@ static void DrawElevationProfile(State& s) {
     // Layout constants
     float leftPadding = 50.0f; // Space for Y-axis labels
     float margin = 10.0f;      // General padding
-    float plotW = width - (leftPadding + margin); // Active graph width
-    float plotH = height - (margin * 3.0f);
+    float plotW = ProfilePlotWidth(s, width); // Active graph width
+    const bool labelled = s.terrain3dActive && s.showElevationProfile && hasElevationScale && plotW >= 180;
+    if (labelled) margin = 22.0f;
+    float plotH = height - margin - (labelled ? 26.0f : 20.0f);
+
+    if (s.range.track >= 0 && plotW > 0) {
+        double offset = 0;
+        if (s.selectedTrack < 0)
+            for (int i = 0; i < s.range.track; ++i) offset += s.tracks[i].stats.distance;
+        auto xAt = [&](int i) {
+            const double dist = offset + s.tracks[s.range.track].cumDist[i];
+            return dipOffset + leftPadding + (float)(plotW * dist / plotTotalDist);
+        };
+        float x = xAt(s.range.first);
+        s.brush->SetColor(D2D1::ColorF(0x006BAC, 0.22f));
+        s.rt->FillRectangle(D2D1::RectF(x-1, panelRect.top,
+            s.range.pending() ? x+1 : xAt(s.range.last)+1, panelRect.bottom), s.brush);
+    }
 
     // 3. Draw Y-Axis Ticks and Horizontal Grid Lines
     if (s.showElevationProfile && hasElevationScale) {
@@ -2253,7 +2376,7 @@ static void DrawElevationProfile(State& s) {
             // Render elevation text (e.g., "450m")
             wchar_t valBuf[32]; swprintf(valBuf, 32, L"%.0fm", eleVal);
             s.brush->SetColor(D2D1::ColorF(D2D1::ColorF::DimGray));
-            D2D1_RECT_F textRect = D2D1::RectF(dipOffset + 5.0f, yp - 7.0f, dipOffset + leftPadding - 5.0f, yp + 7.0f);
+            D2D1_RECT_F textRect = D2D1::RectF(dipOffset + 5.0f, yp - 7.0f, dipOffset + leftPadding - (labelled ? 0.0f : 5.0f), yp + 7.0f);
             s.rt->DrawTextW(valBuf, (UINT32)wcslen(valBuf), s.tf, textRect, s.brush);
         }
     }
@@ -2310,14 +2433,36 @@ static void DrawElevationProfile(State& s) {
             const auto& t = s.tracks[tIdx];
             const auto& ele = profileEle[tIdx];
             if (ele.size() != t.pts.size()) { distAcc += t.stats.distance; continue; }
+            auto position = [&](size_t i) {
+                return D2D1::Point2F(dipOffset + leftPadding + (float)((distAcc + t.cumDist[i]) / plotTotalDist * plotW),
+                    panelRect.bottom - margin - (float)((ele[i] - minE) / (maxE - minE) * plotH));
+            };
+            auto colour = GetTrackColor(tIdx);
+            if (labelled && !ele.empty()) {
+                ID2D1PathGeometry* area = nullptr;
+                ID2D1GeometrySink* sink = nullptr;
+                if (SUCCEEDED(s.d2d->CreatePathGeometry(&area))) {
+                    if (SUCCEEDED(area->Open(&sink))) {
+                        for (size_t i = 0; i < ele.size(); ) {
+                            if (!std::isfinite(ele[i])) { ++i; continue; }
+                            sink->BeginFigure(D2D1::Point2F(position(i).x, panelRect.bottom - margin), D2D1_FIGURE_BEGIN_FILLED);
+                            while (i < ele.size() && std::isfinite(ele[i])) sink->AddLine(position(i++));
+                            sink->AddLine(D2D1::Point2F(position(i-1).x, panelRect.bottom - margin));
+                            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                        }
+                        if (SUCCEEDED(sink->Close())) {
+                            colour.a = 0.13f;
+                            s.brush->SetColor(colour);
+                            s.rt->FillGeometry(area, s.brush);
+                            colour.a = 1.0f;
+                        }
+                        sink->Release();
+                    }
+                    area->Release();
+                }
+            }
             for (size_t i = 1; i < t.pts.size(); ++i) {
                 if (!std::isfinite(ele[i - 1]) || !std::isfinite(ele[i])) continue;
-                // Formula: Offset + LeftPadding + (RelativeDist / TotalDist) * PlotWidth
-                float x1 = dipOffset + leftPadding + (float)((distAcc + t.cumDist[i - 1]) / plotTotalDist * plotW);
-                float x2 = dipOffset + leftPadding + (float)((distAcc + t.cumDist[i]) / plotTotalDist * plotW);
-                float y1 = panelRect.bottom - margin - (float)((ele[i - 1] - minE) / (maxE - minE) * plotH);
-                float y2 = panelRect.bottom - margin - (float)((ele[i] - minE) / (maxE - minE) * plotH);
-
                 double grade = 0.0;
                 const double currentDistM = (i < t.cumDist.size()) ? t.cumDist[i] : 0.0;
                 const double startDistM = currentDistM - 100.0;
@@ -2335,7 +2480,29 @@ static void DrawElevationProfile(State& s) {
                 else if (grade < -2.0) s.brush->SetColor(D2D1::ColorF(0.0f, 0.4f, 0.8f));
                 else s.brush->SetColor(D2D1::ColorF(0.0f, 0.7f, 0.0f));
 
-                s.rt->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), s.brush, 2.0f);
+                s.rt->DrawLine(position(i-1), position(i), s.brush, 2.0f);
+            }
+            if (labelled && !ele.empty() && (s.selectedTrack >= 0 || s.tracks.size() == 1)) {
+                auto mark = [&](size_t i, const wchar_t* name, float left) {
+                    if (!std::isfinite(ele[i])) return;
+                    auto pt = position(i);
+                    auto dot = D2D1::Ellipse(pt, 4, 4);
+                    s.brush->SetColor(D2D1::ColorF(D2D1::ColorF::White));
+                    s.rt->FillEllipse(dot, s.brush);
+                    s.brush->SetColor(colour);
+                    s.rt->DrawEllipse(dot, s.brush, 2);
+                    wchar_t label[64];
+                    swprintf_s(label, L"%s %.0f m", name, t.pts[i].ele);
+                    s.brush->SetColor(D2D1::ColorF(D2D1::ColorF::Black));
+                    s.rt->DrawTextW(label, (UINT32)wcslen(label), s.tf,
+                        D2D1::RectF(left, panelRect.top + 2, left + 110, panelRect.top + 21), s.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                };
+                const float start = position(0).x, end = position(ele.size()-1).x;
+                mark(0, L"Start", start);
+                mark(ele.size()-1, L"Finish", end - 85);
+                size_t peak = HighestPointIndex(t);
+                if (peak < ele.size() && position(peak).x > start + 140 && position(peak).x < end - 140)
+                    mark(peak, L"High", position(peak).x - 36);
             }
             distAcc += t.stats.distance;
         }
@@ -2388,6 +2555,20 @@ static void DrawElevationProfile(State& s) {
         s.rt->PopAxisAlignedClip();
     }
 
+    if (labelled) {
+        // The card already shows totals. Keep the profile x axis aligned with hit testing.
+        int ticks = (std::min)(10, (int)(plotW / 85));
+        s.brush->SetColor(D2D1::ColorF(D2D1::ColorF::DimGray));
+        for (int i = 0; i <= ticks; ++i) {
+            float x = dipOffset + leftPadding + plotW * i / ticks;
+            wchar_t label[32];
+            swprintf_s(label, L"%.2f km", plotTotalDist * i / ticks / 1000);
+            float left = x - (i == ticks ? 65 : i ? 30 : 0);
+            s.rt->DrawTextW(label, (UINT32)wcslen(label), s.tf,
+                D2D1::RectF(left, dipBottom - 19, left + 75, dipBottom), s.brush);
+        }
+        return;
+    }
     // 5. Render Statistics Overlay
     wchar_t statsBuf[512];
     if (s.showElevationProfile && hasElevationScale) {
@@ -2447,6 +2628,31 @@ static bool TrackPointLonLat(const State& s, int trackIndex, int pointIndex, dou
     return true;
 }
 
+// Keep original endpoints even when the 3D polyline skips intermediate samples.
+static void Sync3DRange(State& s) {
+    if (!s.terrain3dActive || !s.terrain3d) return;
+    const auto& r = s.range;
+    double lon1 = 0, lat1 = 0, lon2 = 0, lat2 = 0;
+    TrackPointLonLat(s, r.track, r.first, lon1, lat1);
+    TrackPointLonLat(s, r.track, r.last, lon2, lat2);
+    s.terrain3d->SetRange(r.track, r.first, r.last, lon1, lat1, lon2, lat2);
+}
+
+static void SetTrackRange(State& s, State::Range range) {
+    if (s.range.track < 0 && range.track < 0) return;
+    s.range = range;
+    Sync3DRange(s);
+}
+
+// Show (or hide) the green measure point in the 3D view.
+static void Sync3DMeasurePoint(State& s) {
+    if (!s.terrain3dActive || !s.terrain3d) return;
+    double lon = 0.0, lat = 0.0;
+    const bool visible = (s.selectedTrack < 0 || s.selectedTrack == s.measureTrackIdx) &&
+        TrackPointLonLat(s, s.measureTrackIdx, s.measurePointIdx, lon, lat);
+    s.terrain3d->SetMeasurePoint(visible, lon, lat);
+}
+
 static void DrawSelectedPoint(State& s) {
     const int trackIndex = s.selectedPointTrackIdx;
     const int pointIndex = s.selectedPointIdx;
@@ -2482,13 +2688,96 @@ static void DrawSelectedPoint(State& s) {
         }
         totalDistance += s.tracks[i].stats.distance;
     }
-    const float plotWidth = mapWidth - 60.0f;
+    const float plotWidth = ProfilePlotWidth(s, mapWidth);
     if (totalDistance > 0.0 && plotWidth > 0.0f) {
         const float x = dipOffset + 50.0f + (float)(selectedDistance / totalDistance * plotWidth);
         s.brush->SetColor(D2D1::ColorF(0.9f, 0.1f, 0.15f, 0.85f));
         s.rt->DrawLine(D2D1::Point2F(x, dipBottom - s.profileHeight),
                        D2D1::Point2F(x, dipBottom), s.brush, 2.0f);
     }
+}
+
+static bool ProfilePointX(const State& s, int trackIndex, int pointIndex, float& x) {
+    if (!IsProfileVisible(s) || trackIndex < 0 || trackIndex >= (int)s.tracks.size() ||
+        pointIndex < 0 || pointIndex >= (int)s.tracks[trackIndex].cumDist.size()) return false;
+    if (s.selectedTrack != -1 && s.selectedTrack != trackIndex) return false;
+
+    RECT rc{};
+    GetClientRect(s.hwnd, &rc);
+    const float dipRight = (float)rc.right / s.dpiScale;
+    const float dipOffset = s.tracks.size() > 1 ? (float)s.sidebarWidth / s.dpiScale : 0.0f;
+    const float plotWidth = ProfilePlotWidth(s, dipRight - dipOffset);
+
+    double totalDistance = 0.0;
+    double measureDistance = 0.0;
+    for (size_t i = 0; i < s.tracks.size(); ++i) {
+        if (s.selectedTrack != -1 && s.selectedTrack != (int)i) continue;
+        if ((int)i == trackIndex) measureDistance = totalDistance + s.tracks[i].cumDist[(size_t)pointIndex];
+        totalDistance += s.tracks[i].stats.distance;
+    }
+    if (totalDistance <= 0.0 || plotWidth <= 0.0f) return false;
+    x = dipOffset + 50.0f + (float)(measureDistance / totalDistance * plotWidth);
+    return true;
+}
+
+// Green marker for the measure point on map and profile.
+static void DrawMeasureStart(State& s) {
+    const int trackIndex = s.measureTrackIdx;
+    const int pointIndex = s.measurePointIdx;
+    if (trackIndex < 0) return;
+    if (s.selectedTrack != -1 && s.selectedTrack != trackIndex) return;
+    const auto& track = s.tracks[(size_t)trackIndex];
+
+    RECT rc{};
+    GetClientRect(s.hwnd, &rc);
+    const float dipBottom = (float)rc.bottom / s.dpiScale;
+    const float dipRight = (float)rc.right / s.dpiScale;
+    const float dipOffset = s.tracks.size() > 1 ? (float)s.sidebarWidth / s.dpiScale : 0.0f;
+    const float mapWidth = dipRight - dipOffset;
+    const D2D1_COLOR_F measureColour = D2D1::ColorF(0.0f, 0.6f, 0.2f, 1.0f);
+
+    s.brush->SetColor(measureColour);
+    if (!s.terrain3dActive) {
+        const float mapHeight = dipBottom - ProfileReservedHeight(s);
+        const auto& point = track.pts[(size_t)pointIndex];
+        const float x = (float)(lon2x(point.lon, s.zoom) - (s.cx - mapWidth / 2.0) + dipOffset);
+        const float y = (float)(lat2y(point.lat, s.zoom) - (s.cy - mapHeight / 2.0));
+        // Same size as the red hover circle (hoverCircleRadius), green outline only so the track colour stays visible.
+        const D2D1_ELLIPSE measureMarker = D2D1::Ellipse(D2D1::Point2F(x, y), s.opt.hoverCircleRadius, s.opt.hoverCircleRadius);
+        s.rt->DrawEllipse(measureMarker, s.brush, 2.0f);
+    }
+
+    float profileX = 0.0f;
+    if (ProfilePointX(s, trackIndex, pointIndex, profileX)) {
+        s.rt->DrawLine(D2D1::Point2F(profileX, dipBottom - s.profileHeight),
+                       D2D1::Point2F(profileX, dipBottom), s.brush, 2.0f);
+    }
+}
+
+static int MeasureStartIndex(const State& s, int trackIndex) {
+    return s.measureTrackIdx == trackIndex ? s.measurePointIdx : 0;
+}
+
+// "From meas. pt: 12.34 km  01:02:03" for a track point, measured from the measure point
+// or the track start; distance and time are negative before the measure point.
+static std::wstring MeasureLine(const State& s, int trackIndex, int pointIndex) {
+    const auto& t = s.tracks[(size_t)trackIndex];
+    const int startIndex = MeasureStartIndex(s, trackIndex);
+    const wchar_t* sign = pointIndex < startIndex ? L"-" : L"";
+    const size_t fromIdx = (size_t)(std::min)(pointIndex, startIndex);
+    const size_t toIdx = (size_t)(std::max)(pointIndex, startIndex);
+    const double distanceKm = (t.cumDist[toIdx] - t.cumDist[fromIdx]) / 1000.0;
+    const double seconds = t.cumElapsed[toIdx] - t.cumElapsed[fromIdx];
+    const wchar_t* label = (s.measureTrackIdx == trackIndex) ? L"From meas. pt:" : L"From start:";
+
+    wchar_t line[128];
+    if (seconds > 0.0) {
+        swprintf(line, 128, L"%s %s%.2f km  %s%s", label, sign, distanceKm, sign, FormatDurationHhMmSs(seconds).c_str());
+    }
+    else {
+        swprintf(line, 128, L"%s %s%.2f km", label, sign, distanceKm);
+    }
+    return line;
 }
 
 static void OnPaint(State& s) {
@@ -2513,7 +2802,12 @@ static void OnPaint(State& s) {
 
     s.rt->Clear(D2D1::ColorF(1, 1, 1, 1));
     if (!s.terrain3dActive) {
+        if (s.darkMap) s.rt->Clear(D2D1::ColorF(0x152033));
         DrawTiles(s); // Uses dipOffset and dipRight internally
+        if (s.darkMap) {
+            s.brush->SetColor(D2D1::ColorF(0x061126, 0.56f));
+            s.rt->FillRectangle(D2D1::RectF(dipOffset, 0, dipRight, dipBottom - ProfileReservedHeight(s)), s.brush);
+        }
         DrawTrack(s); // Uses dipOffset and dipRight internally
         DrawWaypoints(s);
         DrawScale(s);
@@ -2531,6 +2825,7 @@ static void OnPaint(State& s) {
     }
     DrawElevationProfile(s);
     DrawSelectedPoint(s);
+    DrawMeasureStart(s);
 
     //Direct Point Access Logic (Tooltips)
     const GpxPoint* hp = nullptr;
@@ -2569,8 +2864,8 @@ static void OnPaint(State& s) {
         // --- WAYPOINT LOGIC ---
         //Elevation Profile Vertical Line (Snap-to-Track)
         if (IsPointInElevationProfile(s, dipMouse)) {
-            float leftPadding = 50.0f, margin = 10.0f;
-            float plotW = mapW - (leftPadding + margin);
+            float leftPadding = 50.0f;
+            float plotW = ProfilePlotWidth(s, mapW);
 
             double bestGeoDist = 1e9;
             double snappedProfileDist = -1.0;
@@ -2651,49 +2946,21 @@ static void OnPaint(State& s) {
         s.brush->SetColor(D2D1::ColorF(D2D1::ColorF::Red));
         s.rt->DrawEllipse(hoverMarker, s.brush, 2.0f);
 
-        // Profile vertical line should be shown when the mouse is over the track on the map.
-        if (IsProfileVisible(s) && !IsPointInElevationProfile(s, dipMouse)) {
-            float leftPadding = 50.0f, margin = 10.0f;
-            float plotW = mapW - (leftPadding + margin);
-            
-            // Calculate exact distance along the plotted segments
-            double hoverDist = 0, plotTotalDist = 0;
-            for (size_t i = 0; i < s.tracks.size(); ++i) {
-                if (s.selectedTrack == -1 || s.selectedTrack == (int)i) {
-                    if ((int)i == s.hoverTrackIdx) {
-                        hoverDist = plotTotalDist + s.tracks[i].cumDist[s.hoverPointIdx];
-                    }
-                    plotTotalDist += s.tracks[i].stats.distance;
-                }
-            }
-            if (plotTotalDist > 0) {
-                float hx = dipOffset + leftPadding + (float)(hoverDist / plotTotalDist * plotW);
-                s.brush->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.5f));
-                s.rt->DrawLine(D2D1::Point2F(hx, dipBottom - s.profileHeight), D2D1::Point2F(hx, dipBottom), s.brush, 1.0f);
-            }
-        }
-
-
-
-        if (IsPointInElevationProfile(s, dipMouse)) {
-            float leftPadding = 50.0f, margin = 10.0f;
-            float plotW = mapW - (leftPadding + margin);
-
-            // Calculate exact distance along the plotted segments
-            double hoverDist = 0, plotTotalDist = 0;
-            for (size_t i = 0; i < s.tracks.size(); ++i) {
-                if (s.selectedTrack == -1 || s.selectedTrack == (int)i) {
-                    if ((int)i == s.hoverTrackIdx) {
-                        hoverDist = plotTotalDist + s.tracks[i].cumDist[s.hoverPointIdx];
-                    }
-                    plotTotalDist += s.tracks[i].stats.distance;
-                }
-            }
-
-            if (plotTotalDist > 0) {
-                float hx = dipOffset + leftPadding + (float)(hoverDist / plotTotalDist * plotW);
-                s.brush->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.5f));
-                s.rt->DrawLine(D2D1::Point2F(hx, dipBottom - s.profileHeight), D2D1::Point2F(hx, dipBottom), s.brush, 1.0f);
+        float hx = 0;
+        if (ProfilePointX(s, s.hoverTrackIdx, s.hoverPointIdx, hx)) {
+            s.brush->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.5f));
+            s.rt->DrawLine(D2D1::Point2F(hx, dipBottom - s.profileHeight), D2D1::Point2F(hx, dipBottom), s.brush, 1.0f);
+            if (s.opt.showMeasureFromHereMenuOption) {
+                const auto& t = s.tracks[(size_t)s.hoverTrackIdx];
+                const double distanceKm = (t.cumDist[s.hoverPointIdx] - t.cumDist[MeasureStartIndex(s, s.hoverTrackIdx)]) / 1000.0;
+                wchar_t profileBuf[32];
+                swprintf(profileBuf, 32, L"%.2f km", distanceKm);
+                const float labelW = 80.0f;
+                const float labelX = (hx + 4.0f + labelW > dipRight) ? hx - 4.0f - labelW : hx + 4.0f; // flip left at the right edge
+                const D2D1_RECT_F labelR = D2D1::RectF(labelX, dipBottom - s.profileHeight + 2.0f, labelX + labelW, dipBottom - s.profileHeight + 20.0f);
+                FillTextBackdrop(s, labelR);
+                s.brush->SetColor(D2D1::ColorF(D2D1::ColorF::Black));
+                s.rt->DrawTextW(profileBuf, (UINT32)wcslen(profileBuf), s.tf, labelR, s.brush);
             }
         }
 
@@ -2722,11 +2989,31 @@ static void OnPaint(State& s) {
         float rectHeight = timeStr.empty() ? 42.0f : 64.0f;
         float rectWidth = timeStr.empty() ? 120.0f : 220.0f;
 
-        D2D1_RECT_F tipR = D2D1::RectF((float)dipMouse.x + 15.0f, (float)dipMouse.y - rectHeight, (float)dipMouse.x + rectWidth, (float)dipMouse.y + 4.0f);
+        // Distance and riding time from the measure point (or the track start if none is set
+        // on this track); both are negative before the measure point.
+        std::wstring tipText = hoverBuf;
+        if (s.opt.showMeasureFromHereMenuOption) {
+            tipText += L"\n" + MeasureLine(s, s.hoverTrackIdx, s.hoverPointIdx);
+            rectHeight += 22.0f; // one extra line, same step as the original (42 -> 64)
+
+            // Widen (never narrow) the tooltip if the text needs more room than the fixed width.
+            IDWriteTextLayout* layout = nullptr;
+            if (SUCCEEDED(s.dwrite->CreateTextLayout(tipText.c_str(), (UINT32)tipText.size(), s.tf, 1000.0f, 1000.0f, &layout))) {
+                DWRITE_TEXT_METRICS metrics{};
+                layout->GetMetrics(&metrics);
+                rectWidth = (std::max)(rectWidth, 15.0f + metrics.widthIncludingTrailingWhitespace + 8.0f); // 15 = tooltip offset from the cursor
+                layout->Release();
+            }
+        }
+
+        const float left = dipMouse.x + rectWidth <= dipRight ? dipMouse.x + 15.f :
+            (std::max)(dipOffset, dipMouse.x - rectWidth);
+        const float top = (std::max)(0.f, dipMouse.y - rectHeight);
+        D2D1_RECT_F tipR = D2D1::RectF(left, top, left + rectWidth - 15.f, top + rectHeight + 4.f);
         FillTextBackdrop(s, tipR);
         s.brush->SetColor(D2D1::ColorF(D2D1::ColorF::Black));
 
-        s.rt->DrawTextW(hoverBuf, (UINT32)wcslen(hoverBuf), s.tf, tipR, s.brush);
+        s.rt->DrawTextW(tipText.c_str(), (UINT32)tipText.size(), s.tf, tipR, s.brush);
     }
 
     s.rt->PopAxisAlignedClip();
@@ -2759,7 +3046,7 @@ static bool FindProfilePointAtX(const State& s, float dipX, int& trackIndex, int
     GetClientRect(s.hwnd, &rc);
     const float dipRight = (float)rc.right / s.dpiScale;
     const float dipOffset = s.tracks.size() > 1 ? (float)s.sidebarWidth / s.dpiScale : 0.0f;
-    const float plotWidth = (dipRight - dipOffset) - 60.0f;
+    const float plotWidth = ProfilePlotWidth(s, dipRight - dipOffset);
     if (plotWidth <= 0.0f) return false;
 
     double totalDistance = 0.0;
@@ -2788,6 +3075,27 @@ static bool FindProfilePointAtX(const State& s, float dipX, int& trackIndex, int
     return false;
 }
 
+static void SelectRange(State& s, int track, int point, bool ctrl) {
+    // Holding Ctrl for both clicks still completes a range on the same track.
+    if (ctrl && (!s.range.pending() || s.range.track != track)) {
+        SetTrackRange(s, {track, point, -1});
+        if (s.opt.showMeasureFromHereMenuOption) {
+            s.measureTrackIdx = track;
+            s.measurePointIdx = point;
+            Sync3DMeasurePoint(s);
+        }
+    } else if (s.range.pending()) {
+        if (s.range.track != track || point == s.range.first) return;
+        SetTrackRange(s, {track, (std::min)(s.range.first, point), (std::max)(s.range.first, point)});
+        InvalidateRect(s.hwnd, nullptr, FALSE);
+        UpdateWindow(s.hwnd);
+        ShowTrackInfoDialog(s);
+    } else {
+        SetTrackRange(s, {});
+    }
+    InvalidateRect(s.hwnd, nullptr, FALSE);
+}
+
 static void OnMouse(State& s, UINT msg, WPARAM wParam, LPARAM lParam) {
     // Single GetClientRect at the top level of the function for efficiency and consistency
     RECT rc; GetClientRect(s.hwnd, &rc);
@@ -2813,9 +3121,24 @@ static void OnMouse(State& s, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         if (dipMouse.x < dipOffset) break;
 
+        float measureX = 0.0f;
+        if (!(wParam & MK_CONTROL) && !s.range.pending() && IsPointInElevationProfile(s, dipMouse) &&
+            ProfilePointX(s, s.measureTrackIdx, s.measurePointIdx, measureX) &&
+            std::abs(dipMouse.x - measureX) <= 5.0f) { // grab tolerance in DIP
+            SetFocus(s.hwnd);
+            s.draggingMeasure = true;
+            SetCapture(s.hwnd);
+            break;
+        }
+
         if (IsPointInElevationProfile(s, dipMouse)) {
             int trackIndex = -1, pointIndex = -1;
             if (FindProfilePointAtX(s, dipMouse.x, trackIndex, pointIndex)) {
+                if ((wParam & MK_CONTROL) || s.range.pending()) {
+                    SelectRange(s, trackIndex, pointIndex, (wParam & MK_CONTROL) != 0);
+                    break;
+                }
+                SetTrackRange(s, {});
                 s.selectedPointTrackIdx = trackIndex;
                 s.selectedPointIdx = pointIndex;
                 s.selectedPointGuideVisible = true;
@@ -2832,6 +3155,30 @@ static void OnMouse(State& s, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         // 2. Map Panning Initiation
         SetFocus(s.hwnd);
+        if ((wParam & MK_CONTROL) || s.range.pending()) {
+            double best = 12;
+            int track = -1, point = -1;
+            const float centerY = (dipBottom - ProfileReservedHeight(s)) / 2;
+            for (int ti = (int)s.tracks.size()-1; ti >= 0; --ti) {
+                if (s.selectedTrack >= 0 && ti != s.selectedTrack) continue;
+                if (!(wParam & MK_CONTROL) && ti != s.range.track) continue;
+                const auto& pts = s.tracks[ti].pts;
+                for (int i = 0; i < (int)pts.size(); ++i) {
+                    double x = lon2x(pts[i].lon, s.zoom)-s.cx+dipMapW/2+dipOffset;
+                    double y = lat2y(pts[i].lat, s.zoom)-s.cy+centerY;
+                    double distance = std::hypot(x-dipMouse.x, y-dipMouse.y);
+                    if (distance < best) {
+                        best = distance;
+                        track = ti;
+                        point = i;
+                    }
+                }
+            }
+            if (track >= 0) {
+                SelectRange(s, track, point, (wParam & MK_CONTROL) != 0);
+                break;
+            }
+        }
         s.panning = true;
         s.panStart = { (LONG)dipMouse.x, (LONG)dipMouse.y }; // Store DIP for logic
         s.panCx = s.cx;
@@ -2863,9 +3210,23 @@ static void OnMouse(State& s, UINT msg, WPARAM wParam, LPARAM lParam) {
             InvalidateRect(s.hwnd, NULL, FALSE);
             break;
         }
+
+        if (s.draggingMeasure) {
+            int trackIndex = -1, pointIndex = -1;
+            if (FindProfilePointAtX(s, dipMouse.x, trackIndex, pointIndex)) {
+                SetTrackRange(s, {});
+                s.measureTrackIdx = trackIndex;
+                s.measurePointIdx = pointIndex;
+                s.hoverTrackIdx = trackIndex;
+                s.hoverPointIdx = pointIndex;
+                Sync3DMeasurePoint(s);
+            }
+            InvalidateRect(s.hwnd, NULL, FALSE);
+            break;
+        }
         if (IsPointInElevationProfile(s, dipMouse)) {
-            float leftPadding = 50.0f, margin = 10.0f;
-            float plotW = dipMapW - (leftPadding + margin);
+            float leftPadding = 50.0f;
+            float plotW = ProfilePlotWidth(s, dipMapW);
             double plotTotalDist = 0;
             for (size_t i = 0; i < s.tracks.size(); ++i) {
                 if (s.selectedTrack == -1 || s.selectedTrack == (int)i) plotTotalDist += s.tracks[i].stats.distance;
@@ -2948,7 +3309,11 @@ static void OnMouse(State& s, UINT msg, WPARAM wParam, LPARAM lParam) {
         break;
     }
     case WM_LBUTTONUP: {
-        if (s.resizingSidebar || s.panning) {
+        if (s.panning && s.range.track >= 0 &&
+            std::abs(dipMouse.x-s.panStart.x) < 3 && std::abs(dipMouse.y-s.panStart.y) < 3)
+            SetTrackRange(s, {});
+        if (s.resizingSidebar || s.panning || s.draggingMeasure) {
+            s.draggingMeasure = false;
             s.resizingSidebar = false;
             s.panning = false;
             if (GetCapture() == s.hwnd) {
@@ -3119,6 +3484,7 @@ static void OnKey(State& s, WPARAM vk, LPARAM forwardedModifiers = -1) {
         return;
     }
     if (vk == 'I' || vk == 'i') { // Track summary dialog
+        if (!s.loadError.empty()) return;
         ShowTrackInfoDialog(s);
         return;
     }
@@ -3205,10 +3571,12 @@ static void UpdateSidebarContent(State& s) {
 // Handle sidebar selection changes
 static void OnSidebarSelChange(State& s) {
     int sel = (int)SendMessage(s.hwndList, LB_GETCURSEL, 0, 0);
+    SetTrackRange(s, {});
     s.selectedTrack = sel - 1;
     s.hoverTrackIdx = -1; // Clear hover state on selection change
     s.hoverPointIdx = -1;
     if (s.terrain3dActive && s.terrain3d) s.terrain3d->SelectTrack(s.selectedTrack);
+    Sync3DMeasurePoint(s);
     InvalidateRect(s.hwnd, nullptr, FALSE);
     if (s.terrain3dActive && s.terrain3d) s.terrain3d->Focus();
     else SetFocus(s.hwnd);
@@ -3286,23 +3654,6 @@ static std::wstring JsonEscape(const std::wstring& value) {
     return escaped;
 }
 
-static std::wstring TrackOverlaySummary(const Track& track, const std::wstring& fallbackName) {
-    const std::wstring name = track.name.empty() ? fallbackName : track.name;
-    wchar_t stats[256]{};
-    swprintf_s(stats, L"%s\nDistance: %.2f km | Ascent: +%.0f m | Descent: -%.0f m",
-               name.c_str(), track.stats.distance / 1000.0, track.stats.ascent, track.stats.descent);
-    return stats;
-}
-
-static std::wstring OverallOverlaySummary(const State& s) {
-    wchar_t stats[320]{};
-    swprintf_s(stats, L"%s\nDistance: %.2f km | Ascent: +%.0f m | Descent: -%.0f m | Elevation: %.0f-%.0f m",
-               s.fileDisplayName.empty() ? L"GPX track" : s.fileDisplayName.c_str(),
-               s.totalDist / 1000.0, s.totalAsc, s.totalDesc,
-               std::isfinite(s.minE) ? s.minE : 0.0, std::isfinite(s.maxE) ? s.maxE : 0.0);
-    return stats;
-}
-
 static std::wstring EffectiveTerrainProvider(const Options& options) {
     std::wstring provider = TrimLower(options.terrainProvider);
     return provider == L"maptiler" ? L"maptiler" : L"terrarium";
@@ -3342,12 +3693,13 @@ static std::wstring BuildTerrain3DPayload(const State& s, bool preserveViewport 
          << L",\"attribution\":\"" << JsonEscape(s.cache ? s.cache->Attribution() : L"") << L"\""
          << L",\"exaggeration\":" << s.opt.terrainExaggeration
          << L",\"lineWidth\":" << s.trackLineWidth
+         << L",\"selectionColor\":\"" << JsonEscape(s.opt.selectionColor) << L"\""
          << L",\"hoverRadius\":" << s.opt.hoverCircleRadius
          << L",\"slopeEnabled\":" << (s.showSlopeColouringOnTrack ? L"true" : L"false")
          << L",\"tilesEnabled\":" << (s.tiles ? L"true" : L"false")
          << L",\"preserveViewport\":" << (preserveViewport ? L"true" : L"false")
          << L",\"selectedTrack\":" << s.selectedTrack
-         << L",\"summary\":\"" << JsonEscape(OverallOverlaySummary(s)) << L"\""
+         << L",\"name\":\"" << JsonEscape(TrackDisplayName(s, -1)) << L"\""
          << L",\"center\":[" << centerLon << L"," << centerLat << L"]"
          << L",\"zoom\":" << s.zoom << L",\"tracks\":[";
 
@@ -3360,9 +3712,22 @@ static std::wstring BuildTerrain3DPayload(const State& s, bool preserveViewport 
         const size_t step = track.pts.size() > proportionalBudget
             ? (track.pts.size() + proportionalBudget - 1) / proportionalBudget
             : 1;
+        // Derive the card and summit from original samples before decimation.
+        TrackTiming timing;
+        for (size_t i = 1; i < track.pts.size(); ++i)
+            timing.add(track.pts[i-1].time, track.pts[i].time,
+                       track.cumDist[i] - track.cumDist[i-1], s.opt.timeGapThresholdSec);
         json << L"{\"name\":\"" << JsonEscape(TrackDisplayName(s, (int)ti))
-             << L"\",\"summary\":\"" << JsonEscape(TrackOverlaySummary(track, TrackDisplayName(s, (int)ti)))
-             << L"\",\"points\":[";
+             << L"\",\"distance\":" << track.stats.distance
+             << L",\"ascent\":" << track.stats.ascent << L",\"descent\":" << track.stats.descent
+             << L",\"moving\":" << timing.moving << L",\"elapsed\":" << timing.elapsed
+             << L",\"timedDistance\":" << timing.timedDistance;
+        const size_t peak = HighestPointIndex(track);
+        if (peak < track.pts.size()) {
+            const auto& pt = track.pts[peak];
+            json << L",\"peak\":[" << pt.lon << L"," << pt.lat << L"," << pt.ele << L"]";
+        }
+        json << L",\"points\":[";
         bool firstPoint = true;
         for (size_t pi = 0; pi < track.pts.size(); pi += step) {
             if (!firstPoint) json << L",";
@@ -3479,6 +3844,7 @@ static void Deactivate3DView(State& s) {
 }
 
 static void Toggle3DView(State& s) {
+    if (!s.loadError.empty()) return;
     const bool hasHoverPoint = s.hoverTrackIdx >= 0 && s.hoverPointIdx >= 0;
     if (hasHoverPoint) {
         s.selectedPointTrackIdx = s.hoverTrackIdx;
@@ -3496,7 +3862,7 @@ static void Toggle3DView(State& s) {
 static void ShowAddTrackFileDialog(State& s);
 
 // Show a context menu for map-specific toggles, mirroring existing keyboard shortcuts.
-static void ShowMapContextMenu(State& s, const POINT& screenPt) {
+static void ShowMapContextMenu(State& s, const POINT& screenPt, int menuTrackIdx, int menuPointIdx) {
     HMENU hMenu = CreatePopupMenu();
     if (!hMenu) {
         return;
@@ -3533,6 +3899,23 @@ static void ShowMapContextMenu(State& s, const POINT& screenPt) {
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, ID_CTX_ADD_TRACK_FILE, L"Add track file...");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+
+    // Opening the menu can clear hover. Use only the captured click target.
+    if (menuTrackIdx < 0 || menuTrackIdx >= (int)s.tracks.size() ||
+        menuPointIdx < 0 || menuPointIdx >= (int)s.tracks[menuTrackIdx].pts.size() ||
+        (s.selectedTrack >= 0 && s.selectedTrack != menuTrackIdx)) {
+        menuTrackIdx = menuPointIdx = -1;
+    }
+    if (s.opt.showMeasureFromHereMenuOption) {
+        const bool canMeasure = menuTrackIdx >= 0 && menuPointIdx >= 0;
+        AppendMenuW(hMenu, canMeasure ? MF_STRING : MF_GRAYED, ID_CTX_MEASURE_FROM_HERE, L"Measure from here");
+        const bool hasMark = s.measureTrackIdx >= 0 && menuTrackIdx == s.measureTrackIdx;
+        const bool canSummarize = menuTrackIdx >= 0 && menuPointIdx >= 0 && menuPointIdx != MeasureStartIndex(s, menuTrackIdx);
+        AppendMenuW(hMenu, canSummarize ? MF_STRING : MF_GRAYED, ID_CTX_MEASURE_SUMMARY,
+            hasMark ? L"Measure summary (from measure point to here)" : L"Measure summary (from start to here)");
+        AppendMenuW(hMenu, s.measureTrackIdx >= 0 ? MF_STRING : MF_GRAYED, ID_CTX_REMOVE_MEASURE, L"Remove measure from here");
+        AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    }
     AppendMenuW(hMenu, MF_STRING, ID_CTX_SHOW_INFO, L"Track summary (I)");
     AppendMenuW(hMenu, MF_STRING, ID_CTX_PRINTSCREEN, L"Copy view to clipboard (Ctrl+C)");
     
@@ -3559,6 +3942,10 @@ static void ShowMapContextMenu(State& s, const POINT& screenPt) {
     const int cmd = (int)TrackPopupMenuEx(hMenu, trackFlags, screenPt.x, screenPt.y, s.hwnd, nullptr);
 
     DestroyMenu(hMenu);
+
+    if ((cmd == ID_CTX_MEASURE_FROM_HERE || cmd == ID_CTX_MEASURE_SUMMARY) &&
+        (menuTrackIdx < 0 || menuTrackIdx >= (int)s.tracks.size() ||
+         menuPointIdx < 0 || menuPointIdx >= (int)s.tracks[menuTrackIdx].pts.size())) return;
 
     if (cmd == 0) {
         return;
@@ -3609,11 +3996,42 @@ static void ShowMapContextMenu(State& s, const POINT& screenPt) {
         CopyListerViewToClipboard(s);
         return;
     }
+    if (cmd == ID_CTX_MEASURE_FROM_HERE) {
+        SetTrackRange(s, {});
+        s.measureTrackIdx = menuTrackIdx;
+        s.measurePointIdx = menuPointIdx;
+        Sync3DMeasurePoint(s);
+        InvalidateRect(s.hwnd, nullptr, FALSE);
+        return;
+    }
+    if (cmd == ID_CTX_MEASURE_SUMMARY) {
+        const int start = MeasureStartIndex(s, menuTrackIdx);
+        SetTrackRange(s, {menuTrackIdx, (std::min)(start, menuPointIdx), (std::max)(start, menuPointIdx)});
+        InvalidateRect(s.hwnd, nullptr, FALSE);
+        UpdateWindow(s.hwnd);
+        ShowTrackInfoDialog(s);
+        return;
+    }
+    if (cmd == ID_CTX_REMOVE_MEASURE) {
+        SetTrackRange(s, {});
+        s.measureTrackIdx = -1;
+        s.measurePointIdx = -1;
+        Sync3DMeasurePoint(s);
+        InvalidateRect(s.hwnd, nullptr, FALSE);
+        return;
+    }
 }
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     auto s = reinterpret_cast<State*>(GetWindowLongPtrW(h, GWLP_USERDATA));
     switch (m) {
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED:
+        if (s) {
+            UpdateMapTheme(*s);
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        break;
     case GPXLISTER_QUERY_RENDER_MODE:
         if (!s) return 0;
         if (s->terrain3dFailure) return -1;
@@ -3667,7 +4085,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 break;
             }
 
-            ShowMapContextMenu(*s, screenPt);
+            ShowMapContextMenu(*s, screenPt, s->hoverTrackIdx, s->hoverPointIdx);
             return 0;
         } break;
     case WM_NCCREATE: {
@@ -3717,6 +4135,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     TrackPointLonLat(*s, s->selectedPointTrackIdx, s->selectedPointIdx, lon, lat)) {
                     s->terrain3d->HighlightPoint(s->selectedPointTrackIdx, s->selectedPointIdx, lon, lat, false);
                 }
+                Sync3DMeasurePoint(*s);
+                Sync3DRange(*s);
                 s->terrain3d->Focus();
             }
             InvalidateRect(h, nullptr, FALSE);
@@ -3752,13 +4172,29 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             double lon, lat;
             if (s->terrain3dActive && s->terrain3d && TrackPointLonLat(*s, (int)w, (int)l, lon, lat)) {
                 s->terrain3d->HighlightPoint((int)w, (int)l, lon, lat, false);
+                if (s->opt.showMeasureFromHereMenuOption)
+                    s->terrain3d->SetMeasureText((int)w, (int)l, MeasureLine(*s, (int)w, (int)l));
             }
             InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
+    case TERRAIN3D_RANGE_MSG:
     case TERRAIN3D_SELECT_MSG:
-        if (s && (int)w >= 0 && (int)w < (int)s->tracks.size() &&
+        if (!s || !s->terrain3dActive) return 0;
+        if (m == TERRAIN3D_SELECT_MSG && (int)w == -1 && (int)l == -1) {
+            SetTrackRange(*s, {});
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
+        if ((int)w >= 0 && (int)w < (int)s->tracks.size() &&
+            (s->selectedTrack < 0 || s->selectedTrack == (int)w) &&
             (int)l >= 0 && (int)l < (int)s->tracks[(size_t)w].pts.size()) {
+            if (m == TERRAIN3D_RANGE_MSG || s->range.pending()) {
+                SelectRange(*s, (int)w, (int)l, m == TERRAIN3D_RANGE_MSG);
+                if (s->terrain3dActive && s->terrain3d) s->terrain3d->Focus();
+                return 0;
+            }
+            SetTrackRange(*s, {});
             s->selectedPointTrackIdx = (int)w;
             s->selectedPointIdx = (int)l;
             s->selectedPointGuideVisible = true;
@@ -3778,11 +4214,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case TERRAIN3D_CONTEXT_MSG:
-        if (s) {
-            POINT screenPoint{};
-            GetCursorPos(&screenPoint);
-            ShowMapContextMenu(*s, screenPoint);
-        }
+        if (s && s->terrain3dActive && s->terrain3d)
+            ShowMapContextMenu(*s, s->terrain3d->ContextScreenPoint(), (int)w, (int)l);
         return 0;
     case TERRAIN3D_KEY_MSG:
         if (s) OnKey(*s, w, l);
@@ -3801,6 +4234,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             InvalidateRect(h, NULL, TRUE);
         } break;
     case WM_TIMER:
+        if (s && w == TIMER_IMPORT_WARNING) {
+            KillTimer(h, TIMER_IMPORT_WARNING);
+            if (s->importWarning) ShowWindow(s->importWarning, SW_HIDE);
+            return 0;
+        }
         if (s && w == TIMER_DOWNLOAD) {
             InvalidateRect(h, NULL, FALSE);
             if (s->cache->Pending() == 0)
@@ -3809,8 +4247,17 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_PAINT:
         if (s) {
             PAINTSTRUCT ps;
-            BeginPaint(h, &ps);
-            OnPaint(*s);
+            HDC dc = BeginPaint(h, &ps);
+            if (!s->loadError.empty()) {
+                RECT box;
+                GetClientRect(h, &box);
+                FillRect(dc, &box, GetSysColorBrush(COLOR_WINDOW));
+                InflateRect(&box, -16, -16);
+                SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+                SetBkMode(dc, TRANSPARENT);
+                const auto message = s->fileDisplayName + L"\n\n" + s->loadError;
+                DrawTextW(dc, message.c_str(), -1, &box, DT_WORDBREAK | DT_NOPREFIX);
+            } else OnPaint(*s);
             EndPaint(h, &ps);
         } break;
         // Zoom on Double Click logic replacing FitToWindow
@@ -3843,8 +4290,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 }
             }
 
-            float leftPadding = 50.0f, margin = 10.0f;
-            float plotW = dipRight - dipOffset - (leftPadding + margin);
+            float leftPadding = 50.0f;
+            float plotW = ProfilePlotWidth(*s, dipRight - dipOffset);
             double plotTotalDist = 0;
 
             for (size_t i = 0; i < s->tracks.size(); ++i) {
@@ -3944,6 +4391,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (s && (HWND)l != h) {
             s->resizingSidebar = false;
             s->panning = false;
+            s->draggingMeasure = false;
         }
         break;
     case WM_DESTROY:
@@ -4040,8 +4488,7 @@ static bool LoadTracksFromSupportedPath(HWND parent, const wchar_t* filePath, co
         pathToLoad = tempGpx.path.c_str();
     }
     if (IsKmlPath(filePath)) {
-        if (!ConvertKmlToGpx(parent, filePath, opt, tempGpx.path, tempGpx.dir)) {
-            error = L"KML/KMZ conversion failed";
+        if (!ConvertKmlToGpx(error, filePath, opt, tempGpx.path, tempGpx.dir)) {
             return false;
         }
         pathToLoad = tempGpx.path.c_str();
@@ -4136,13 +4583,22 @@ static void ShowAddTrackFileDialog(State& s) {
         s.waypoints.insert(s.waypoints.end(), std::make_move_iterator(newWaypoints.begin()), std::make_move_iterator(newWaypoints.end()));
     }
 
-    if (appendedTracks == 0 && appendedWaypoints == 0) {
-        if (!failures.empty()) {
-            MessageBoxW(s.hwnd, (L"No additional files were added:\n" + failures).c_str(), L"GPXLister add track file", MB_OK | MB_ICONWARNING);
-        }
-        return;
+    if (!failures.empty()) {
+        // Keep the existing map usable when an additional file fails.
+        if (!s.importWarning)
+            s.importWarning = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_NOPREFIX | WS_BORDER,
+                0, 0, 0, 0, s.hwnd, nullptr, g_hInst, nullptr);
+        RECT client{};
+        GetClientRect(s.hwnd, &client);
+        SetWindowTextW(s.importWarning, (L"Could not add:" + failures).c_str());
+        SetWindowPos(s.importWarning, HWND_TOP, 8, 8, (std::max)(1L, client.right-16),
+                     (int)(90*s.dpiScale), SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        SetTimer(s.hwnd, TIMER_IMPORT_WARNING, 10000, nullptr);
     }
+    if (appendedTracks == 0 && appendedWaypoints == 0) return;
 
+    s.loadError.clear();
+    s.range = {};
     s.selectedTrack = -1;
     s.hoverTrackIdx = -1;
     s.hoverPointIdx = -1;
@@ -4155,12 +4611,9 @@ static void ShowAddTrackFileDialog(State& s) {
     if (s.terrain3dActive) Refresh3DView(s);
     InvalidateRect(s.hwnd, NULL, TRUE);
 
-    if (!failures.empty()) {
-        MessageBoxW(s.hwnd, (L"Some files could not be added:\n" + failures).c_str(), L"GPXLister add track file", MB_OK | MB_ICONWARNING);
-    }
 }
 
-static HWND DoLoad(HWND ParentWin, const wchar_t* path, const wchar_t* displayPath, int ShowFlags) {
+static HWND DoLoad(HWND ParentWin, const wchar_t* path, const wchar_t* displayPath, int ShowFlags, const std::wstring& error = {}) {
     HRESULT hrCo = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     if (FAILED(hrCo) && hrCo != RPC_E_CHANGED_MODE) return NULL;
 
@@ -4171,6 +4624,8 @@ static HWND DoLoad(HWND ParentWin, const wchar_t* path, const wchar_t* displayPa
     s->parent = ParentWin;
     s->fileDisplayName = GetPathStem(displayPath ? displayPath : path);
     LoadOptions(s->opt);
+    s->tcDark = (ShowFlags & lcp_darkmode) != 0;
+    UpdateMapTheme(*s);
     MapOrderValidation mapOrder = ValidateMapTypeOrder(s->opt);
     s->mapTypeOrder = std::move(mapOrder.order);
     s->mapConfigWarning = std::move(mapOrder.warning);
@@ -4178,12 +4633,12 @@ static HWND DoLoad(HWND ParentWin, const wchar_t* path, const wchar_t* displayPa
         MessageBoxW(ParentWin, s->mapConfigWarning.c_str(), L"GPXLister map configuration", MB_OK | MB_ICONWARNING);
     }
 
-    s->tracks.clear(); // Explicitly clear any stale data before parsing
-    if (ParseGpxFile(path, s->tracks)) ComputeBounds(*s); // Compute bounds only if we have tracks
-
-    //Parse waypoints additionally
-    s->waypoints.clear();
-    if (ParseGpxWaypoints(path, s->waypoints)) {
+    s->loadError = error;
+    if (error.empty()) {
+        ParseGpxFile(path, s->tracks);
+        ParseGpxWaypoints(path, s->waypoints);
+        if (s->tracks.empty() && s->waypoints.empty() && IsKmlPath(displayPath))
+            s->loadError = L"No GPX tracks or waypoints found after KML conversion.";
         ComputeBounds(*s);
     }
 
@@ -4245,8 +4700,9 @@ HWND WINAPI ListLoadW(HWND ParentWin, WCHAR* FileToLoad, int ShowFlags) {
         pathToLoad = tempGpx.path.c_str();
     }
     if (IsKmlPath(FileToLoad)) {
-        if (!ConvertKmlToGpx(ParentWin, FileToLoad, opt, tempGpx.path, tempGpx.dir)) {
-            return NULL;
+        std::wstring error;
+        if (!ConvertKmlToGpx(error, FileToLoad, opt, tempGpx.path, tempGpx.dir)) {
+            return DoLoad(ParentWin, nullptr, FileToLoad, ShowFlags, error);
         }
         pathToLoad = tempGpx.path.c_str();
     }
@@ -4275,29 +4731,37 @@ int WINAPI ListLoadNextW(HWND ParentWin, HWND ListWin, WCHAR* FileToLoad, int Sh
         }
         pathToLoad = tempGpx.path.c_str();
     }
-    if (IsKmlPath(FileToLoad)) {
-        if (!ConvertKmlToGpx(ParentWin, FileToLoad, s->opt, tempGpx.path, tempGpx.dir)) {
-            return LISTPLUGIN_ERROR;
-        }
+    std::wstring loadError;
+    if (IsKmlPath(FileToLoad) && ConvertKmlToGpx(loadError, FileToLoad, s->opt, tempGpx.path, tempGpx.dir))
         pathToLoad = tempGpx.path.c_str();
-    }
 
     std::vector<Track> newTracks;
     std::vector<GpxWaypoint> newWaypoints;
-    bool hasTracks = ParseGpxFile(pathToLoad, newTracks);
-    bool hasWaypoints = ParseGpxWaypoints(pathToLoad, newWaypoints);
-    if (!hasTracks && !hasWaypoints) {
-        return LISTPLUGIN_ERROR;
+    if (loadError.empty()) {
+        ParseGpxFile(pathToLoad, newTracks);
+        ParseGpxWaypoints(pathToLoad, newWaypoints);
+        if (newTracks.empty() && newWaypoints.empty()) {
+            if (!IsKmlPath(FileToLoad)) return LISTPLUGIN_ERROR;
+            loadError = L"No GPX tracks or waypoints found after KML conversion.";
+        }
     }
-
+    if (!loadError.empty() && s->terrain3dActive) Deactivate3DView(*s);
+    if (s->importWarning) ShowWindow(s->importWarning, SW_HIDE);
+    s->tcDark = (ShowFlags & lcp_darkmode) != 0;
+    UpdateMapTheme(*s);
+    s->range = {};
     //Reset hover state for new file to prevent stale index access
     s->hoverTrackIdx = -1;
     s->hoverPointIdx = -1;
     s->selectedPointTrackIdx = -1;
     s->selectedPointIdx = -1;
     s->selectedPointGuideVisible = false;
+    s->measureTrackIdx = -1;
+    s->measurePointIdx = -1;
+    s->draggingMeasure = false;
     s->terrain3dFailure = false;
     s->terrain3dError.clear();
+    s->loadError = std::move(loadError);
     s->tracks = std::move(newTracks);
     s->waypoints = std::move(newWaypoints);
     s->selectedTrack = -1;
@@ -4318,6 +4782,7 @@ int WINAPI ListLoadNextW(HWND ParentWin, HWND ListWin, WCHAR* FileToLoad, int Sh
     s->zoom = std::clamp(s->opt.initialZoom, 3, 19);
     FitToWindow(*s);
     if (s->terrain3dActive) Refresh3DView(*s);
+    Sync3DMeasurePoint(*s);
     InvalidateRect(ListWin, NULL, TRUE);
     return LISTPLUGIN_OK;
 }
@@ -4348,6 +4813,11 @@ int WINAPI ListSendCommand(HWND ListWin, int Command, int Parameter) {
         return LISTPLUGIN_OK;
     }
 
+    if (Command == lc_newparams) {
+        s->tcDark = (Parameter & lcp_darkmode) != 0;
+        UpdateMapTheme(*s);
+        InvalidateRect(ListWin, nullptr, FALSE);
+    }
     if (Command == lc_newparams && (Parameter & lcp_fittowindow) != 0) {
         // Total Commander routes its F shortcut here as a toggled image-view option.
         // For a map view, fit is an action: both toggle directions should re-fit.

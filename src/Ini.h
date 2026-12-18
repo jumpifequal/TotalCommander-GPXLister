@@ -4,6 +4,9 @@
 #include <string>
 
 struct Options {
+    int colorTheme = 0;
+    bool directionArrows = true;
+    wchar_t selectionColor[16] = L"#FFFFFF";
     bool useTiles = true;
     bool showGridWhenNoTiles = true;
     bool showScale = true;
@@ -48,6 +51,7 @@ struct Options {
     bool showSlopeColouringOnTrack = false; // Progressive slope colouring for the map track polyline.
     float trackLineWidth = 2.0f; // Stroke width for drawing the track polyline on the map.
     float hoverCircleRadius = 6.0f; // Shared 2D/3D hover-marker radius in logical pixels.
+    bool showMeasureFromHereMenuOption = true;
     wchar_t speedProfileColor[16] = L"#0059F2"; // Speed profile colour as #RRGGBB.
     wchar_t fitConverter[MAX_PATH] = L"Fit2Gpx.exe";
     wchar_t fitArgs[512] = L"";
@@ -55,6 +59,7 @@ struct Options {
     wchar_t kmlConverter[MAX_PATH] = L"kml2gpx.exe";
     wchar_t kmlArgs[512] = L"";
     int kmlTimeoutSec = 60;
+    int timeGapThresholdSec = 600;
 };
 
 void LoadOptions(Options& o);
